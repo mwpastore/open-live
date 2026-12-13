@@ -28,6 +28,242 @@ components:
   schemas:
     # ── Primitives ──────────────────────────────────────────────────────────────
 
+    IntercomConnectionStatus:
+      type: object
+      description: Status of the intercom connection in effect (issue #617). Never carries a secret.
+      required: [source, configured, url, mode, modeOverridden, tokenSet, whipKeySet, patSource, oscPatSet, problem, updatedAt]
+      properties:
+        source:
+          type: string
+          enum: [stored, env, none]
+        configured:
+          type: boolean
+        url:
+          type: [string, 'null']
+        mode:
+          type: [string, 'null']
+          enum: [osc, direct, null]
+        modeOverridden:
+          type: boolean
+        tokenSet:
+          type: boolean
+        whipKeySet:
+          type: boolean
+        patSource:
+          type: [string, 'null']
+          enum: [OscAccessToken, INTERCOM_MANAGER_TOKEN, null]
+        oscPatSet:
+          type: boolean
+        problem:
+          type: [string, 'null']
+        updatedAt:
+          type: [string, 'null']
+          format: date-time
+
+    StorageConnectionS3:
+      type: object
+      description: |
+        An S3-compatible storage connection (`docs/specs/storage-connections.md`). `kind` is always
+        `s3` in responses (also on the synthetic `default` entry); stored documents written before
+        OL-82 have no `kind` and are `s3`. The secret key is never returned (only `secretKeySet`).
+      required: [id, kind, name, endpoint, region, useSsl, role, accessKey, secretKeySet]
+      properties:
+        id:
+          type: string
+          example: stconn-6f1c0d2e-1111-2222-3333-444455556666
+        kind:
+          type: string
+          const: s3
+        name:
+          type: string
+        endpoint:
+          type: string
+        region:
+          type: string
+        useSsl:
+          type: boolean
+        defaultBucket:
+          type: string
+        role:
+          type: string
+          enum: [clip, recording, both]
+        accessKey:
+          type: string
+        secretKeySet:
+          type: boolean
+        isDefault:
+          type: boolean
+          description: Only on the synthetic `default` entry.
+        createdAt:
+          type: [string, 'null']
+          format: date-time
+        updatedAt:
+          type: [string, 'null']
+          format: date-time
+
+    StorageConnectionTams:
+      type: object
+      description: |
+        A TAMS gateway storage connection (OL-82, `docs/specs/tams-storage-output.md` §3.1). Built
+        field by field: no S3 field, and the static token is never returned (only `tokenSet`).
+      required: [id, kind, name, gatewayUrl, authMode, tokenSet, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          example: stconn-6f1c0d2e-1111-2222-3333-444455556666
+        kind:
+          type: string
+          const: tams
+        name:
+          type: string
+        gatewayUrl:
+          type: string
+          description: Normalised gateway base URL, no trailing slash.
+        authMode:
+          type: string
+          enum: [osc, static]
+          description: Always follows the gateway host (OL-84) — `osc` for an OSC service host, else `static`.
+        oscServiceId:
+          type: string
+          description: '`osc` only.'
+        tokenSet:
+          type: boolean
+          description: Whether a static token is stored. The token itself is never returned.
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+
+    StorageConnection:
+      oneOf:
+        - $ref: '#/components/schemas/StorageConnectionS3'
+        - $ref: '#/components/schemas/StorageConnectionTams'
+      discriminator:
+        propertyName: kind
+        mapping:
+          s3: '#/components/schemas/StorageConnectionS3'
+          tams: '#/components/schemas/StorageConnectionTams'
+
+    StorageConnectionS3Input:
+      type: object
+      description: |
+        `kind: s3` (or absent). A TAMS field (`gatewayUrl`, `authMode`, `oscServiceId`, `token`) or a
+        stored field (`secretKeyEnc`, `tokenEnc`) is a 400. On PATCH every field is optional.
+      required: [name, endpoint, accessKey, secretKey]
+      properties:
+        kind:
+          type: string
+          const: s3
+        name:
+          type: string
+          minLength: 1
+          maxLength: 256
+        endpoint:
+          type: string
+          description: Host, optionally with scheme and port. SSRF-gated by `TRUSTED_STORAGE_HOSTS`.
+        region:
+          type: string
+        useSsl:
+          type: boolean
+        accessKey:
+          type: string
+        secretKey:
+          type: string
+          writeOnly: true
+        defaultBucket:
+          type: string
+        role:
+          type: string
+          enum: [clip, recording, both]
+
+    StorageConnectionTamsInput:
+      type: object
+      additionalProperties: false
+      description: |
+        `kind: tams` (spec §3.1). An S3 field (`endpoint`, `region`, `useSsl`, `accessKey`,
+        `secretKey`, `defaultBucket`, `role`), `tokenEnc`, `secretKeyEnc` or any unknown field is a
+        400. On PATCH every field is optional, `kind` may only repeat the stored kind
+        (`kind cannot be changed; create a new connection`), `token: null` clears the token,
+        a host change to the other kind switches `authMode` (OL-84), switching to `osc` clears the token, and a stored token is kept only while the mode stays `static`
+        and the gateway origin is unchanged.
+      required: [kind, name, gatewayUrl]
+      properties:
+        kind:
+          type: string
+          const: tams
+        name:
+          type: string
+          minLength: 1
+          maxLength: 256
+        gatewayUrl:
+          type: string
+          maxLength: 2048
+          description: |
+            Absolute `https://` URL (`http://` only for a host in `TRUSTED_TAMS_HOSTS`), no user info,
+            query or fragment; trailing `/` removed. A private/loopback/link-local host is refused
+            unless it matches `TRUSTED_TAMS_HOSTS`. The check is on the hostname literal (no DNS
+            resolution), as for S3 endpoints.
+        authMode:
+          type: string
+          enum: [osc, static]
+          description: |
+            Always follows the gateway host (OL-84): `osc` for an OSC host (`*.osaas.io`), else
+            `static`, inferred on create and again on every PATCH from the (new) host. Optional; when
+            given it must equal the inferred mode, else 400. `osc` needs an https OSC host of
+            `oscServiceId`; `static` is refused for an OSC host.
+        oscServiceId:
+          type: string
+          pattern: '^[a-z0-9-]{1,64}$'
+          default: eyevinn-tams-gateway
+          description: '`osc` only.'
+        token:
+          type: [string, 'null']
+          minLength: 1
+          maxLength: 4096
+          pattern: '^[\x21-\x7e]+$'
+          writeOnly: true
+          description: |
+            `static` only, optional. Visible ASCII only (no whitespace or control characters); a value
+            starting with `encv1:` is refused. Stored encrypted with the storage-connection key
+            (`STORAGE_CONNECTION_KEY`, else the shared stored credential key), never returned (see
+            `tokenSet`), never logged. Refused with `osc`. In production with no key configured, a
+            request carrying a token answers 503 and writes nothing. PATCH: `null` clears it.
+
+    TamsConnectionTestResult:
+      oneOf:
+        - type: object
+          required: [ok, stage, latencyMs, gateway]
+          properties:
+            ok:
+              type: boolean
+              const: true
+            stage:
+              type: string
+              const: done
+            latencyMs:
+              type: integer
+            gateway:
+              type: object
+              properties:
+                eventStreamMechanisms:
+                  type: array
+                  items:
+                    type: string
+        - type: object
+          required: [ok, stage, error]
+          properties:
+            ok:
+              type: boolean
+              const: false
+            stage:
+              type: string
+              enum: [credential, connect, auth, response]
+              description: '`auth` = the gateway answered 401/403.'
+            error:
+              type: string
+
     StreamType:
       type: string
       enum: [srt, efp, whip, html, clip]
@@ -122,12 +358,19 @@ components:
 
     OutputType:
       type: string
-      enum: [mpegtssrt, efpsrt, whep, recording]
+      enum: [mpegtssrt, efpsrt, whep, recording, tams]
       description: >
         Output kind. 'recording' records the programme with Strom's builtin
-        recorder to Strom's media path. When MinIO/S3 is configured the segments
-        are uploaded to object storage on deactivate and listed by the
-        /recordings endpoints; otherwise they stay on Strom.
+        recorder to Strom's media path. The segments are uploaded on deactivate to
+        a storage connection named by `connectionId`, or to the MinIO/S3 store
+        when MinIO/S3 is configured, and listed by the /recordings endpoints.
+        With neither, creating the output returns 400 unless the server sets
+        `RECORDING_LOCAL_ONLY=true` (default off); then the segments stay on
+        Strom's media path with no upload and no retention.
+        'tams' (OL-82) writes TAMS flows to the TAMS gateway of a `kind: tams`
+        storage connection (`connectionId`, required) with the writing settings in
+        `tams`. It is a reusable catalogue item: each production it is assigned to
+        writes its own flows, so sharing it shares the settings only.
 
     OutputStatus:
       type: string
@@ -173,6 +416,28 @@ components:
           type: string
         address:
           type: string
+          description: >-
+            For srt/efp: `srt://host:port[?params]`, the hostless listener form
+            `srt://:PORT?mode=listener` (`srt://:0` assigns a reserved port), or an
+            SRT relay address `srt+relay://<id>[@<relay>][?params]` (an explicit id is
+            `[A-Za-z0-9_-]{16,64}`, shorter ids are refused as guessable;
+            `srt+relay://auto` generates the id once, and a later `auto` keeps the
+            stored id). `@<relay>` names one of the relays in server-info
+            `srt.relays` (`[a-z0-9-]{1,32}`); without it the default relay is used,
+            and Open Live stores the default relay without `@`. A later `auto`
+            without `@` also keeps the stored relay (so renewing the passphrase
+            never moves the stream); `auto@<relay>` moves the stored id to that
+            relay, `auto@default` back to the default one. On such an `auto` patch
+            the passphrase follows the query: no `passphrase` key keeps the stored
+            passphrase (and the stored `pbkeylen` unless one is sent), so moving to
+            another relay never needs it retyped; `passphrase=` (empty) removes it;
+            `passphrase=<value>` sets it. An empty `passphrase=` is never stored on
+            a relay address. A relay id may be held
+            by one source or output only, whichever relay either uses (409 otherwise). Relay addresses bind no port; `mode`, `streamid`,
+            `localaddress` and `localport` are not allowed on them. Passphrases are
+            masked as `***` in responses.
+        connect:
+          $ref: '#/components/schemas/SrtConnect'
         streamType:
           $ref: '#/components/schemas/StreamType'
         status:
@@ -332,7 +597,14 @@ components:
         url:
           type: string
           description: >-
-            Operator-authored SRT bind/listen URI (e.g. srt://:43524?mode=listener).
+            Operator-authored SRT bind/listen URI (e.g. srt://:43524?mode=listener),
+            or an SRT relay address `srt+relay://<id>[@<relay>][?params]`
+            (`srt+relay://auto` generates the id once; a later `auto` keeps it,
+            and keeps the stored relay unless it names one, and the stored
+            passphrase unless it has a `passphrase` key, `passphrase=` removing
+            it, as on sources; explicit ids are 16-64
+            characters and unique across sources and outputs, 409 otherwise;
+            `@<relay>` as on sources, default relay when absent).
             Undefined for whep outputs. Round-tripped by POST/PATCH.
         connect:
           $ref: '#/components/schemas/SrtConnect'
@@ -342,13 +614,176 @@ components:
           description: >-
             Derived output health (issue #255). Read-only; computed on read from
             the owning production's live flow state, not persisted. Optional —
-            an absent value is equivalent to `unknown`.
+            an absent value is equivalent to `unknown`. Never present on a
+            `tams` output.
+        connectionId:
+          type: string
+          description: >-
+            `recording` outputs: the storage connection the segments are uploaded
+            to (absent = the default env store). `tams` outputs: the `kind: tams`
+            storage connection the flows are written through (always present).
+        tams:
+          allOf:
+            - $ref: '#/components/schemas/TamsOutputSettings'
+          description: >-
+            `tams` outputs only. The stored settings; an absent field is the
+            instance default.
+        tamsEffective:
+          allOf:
+            - $ref: '#/components/schemas/TamsOutputEffectiveSettings'
+          description: '`tams` outputs only. `tams` with the instance defaults filled in.'
+        expectedDelayMs:
+          type: object
+          description: >-
+            `tams` outputs only. Expected delay behind live, for a reader that
+            follows the live edge, for the effective segment length S (ADR-015 budget): `low = S + 100 + M`,
+            `high = 2·S + 300 + M`, `M = clamp(S + 400, 800, 3000)`.
+          required: [low, high]
+          properties:
+            low:
+              type: integer
+            high:
+              type: integer
+        appliesFrom:
+          type: string
+          enum: [now, next-activation]
+          description: >-
+            PATCH of a `tams` output only. `next-activation` when an active or
+            activating production has the output assigned (settings are read at
+            activation), else `now`.
         createdAt:
           type: string
           format: date-time
         updatedAt:
           type: string
           format: date-time
+
+    TamsOutputSettings:
+      type: object
+      additionalProperties: false
+      description: >-
+        Writing settings of a `tams` output (OL-82). Every field is optional;
+        absent = the instance default (`GET /api/v1/outputs/tams-defaults`).
+        An unknown field is a 400.
+      properties:
+        segmentMs:
+          type: integer
+          minimum: 200
+          maximum: 10000
+          description: Segment length in ms (default `TAMS_SEGMENT_MS`).
+        retentionS:
+          type: integer
+          description: 0 (keep everything) or 30 to 2 592 000 s (default `TAMS_RETENTION_S`).
+        container:
+          type: string
+          enum: [mpegts, mp4]
+          description: Default `mpegts`.
+        videoBitrateKbps:
+          type: integer
+          minimum: 500
+          maximum: 50000
+          description: Default `TAMS_VIDEO_BITRATE_KBPS`.
+
+    TamsOutputSettingsPatch:
+      type: object
+      additionalProperties: false
+      description: >-
+        As `TamsOutputSettings`; an omitted field keeps the stored value and
+        `null` goes back to the instance default.
+      properties:
+        segmentMs:
+          type: integer
+          nullable: true
+          minimum: 200
+          maximum: 10000
+        retentionS:
+          type: integer
+          nullable: true
+        container:
+          type: string
+          nullable: true
+          enum: [mpegts, mp4]
+        videoBitrateKbps:
+          type: integer
+          nullable: true
+          minimum: 500
+          maximum: 50000
+
+    TamsOutputEffectiveSettings:
+      type: object
+      required: [segmentMs, retentionS, container, videoBitrateKbps]
+      properties:
+        segmentMs:
+          type: integer
+        retentionS:
+          type: integer
+        container:
+          type: string
+          enum: [mpegts, mp4]
+        videoBitrateKbps:
+          type: integer
+
+    TamsOutputDefaults:
+      type: object
+      required: [defaults, ranges, capability]
+      properties:
+        defaults:
+          type: object
+          required: [segmentMs, retentionS, container, videoBitrateKbps, maxInputs]
+          properties:
+            segmentMs:
+              type: integer
+            retentionS:
+              type: integer
+            container:
+              type: string
+              enum: [mpegts, mp4]
+            videoBitrateKbps:
+              type: integer
+            maxInputs:
+              type: integer
+              description: >-
+                `TAMS_MAX_INPUTS` (default 8): the most sources one production
+                captures. A `tams` assignment with more `feeds.sources` is refused
+                on save (409 `tams-cap-reached`).
+        ranges:
+          type: object
+          description: >-
+            Inclusive `[min, max]`. `retentionS` also accepts 0 (keep everything).
+          required: [segmentMs, retentionS, videoBitrateKbps]
+          properties:
+            segmentMs:
+              type: array
+              items:
+                type: integer
+              minItems: 2
+              maxItems: 2
+            retentionS:
+              type: array
+              items:
+                type: integer
+              minItems: 2
+              maxItems: 2
+            videoBitrateKbps:
+              type: array
+              items:
+                type: integer
+              minItems: 2
+              maxItems: 2
+        capability:
+          type: object
+          description: >-
+            Whether the shared Strom can write TAMS flows (cached block list:
+            `builtin.tams_output` with `segment_duration_ms` and `tams_key`). A hint
+            only; activation checks again.
+          required: [state]
+          properties:
+            state:
+              type: string
+              enum: [ok, missing, unknown]
+            reason:
+              type: string
+              description: Present when `state` is not `ok`.
 
     RecordingAsset:
       type: object
@@ -479,35 +914,74 @@ components:
     SrtConnect:
       type: object
       description: >-
-        Read-only, server-derived dial-in address an external SRT caller uses to
-        reach this output. Present only on mpegtssrt/efpsrt outputs that have a
-        well-formed bind URL. `uri`/`host` are null (with a `reason`) when the
-        Strom SRT host cannot be resolved server-side; `port` is always present.
+        Read-only, server-derived dial-in address an external SRT party uses to
+        reach this output or source. Present only on mpegtssrt/efpsrt outputs and
+        srt/efp sources that have a well-formed address. `uri`/`host` are null
+        (with a `reason`) when the address cannot be resolved server-side. For an
+        SRT relay address (`srt+relay://<id>[@<relay>]`) it is that relay's public
+        address as Strom reports it, `srt://<public host:port>?streamid=<id>`, with
+        `source: srt-relay`, `mode: caller` and `relay`. Never carries the passphrase.
+        `warning` reports a direction Strom says cannot work here, or a listener port
+        outside Strom's reported port ranges (never enforced).
       required: [uri, host, port, mode, source]
       properties:
         uri:
           type: string
           nullable: true
-          description: Assembled srt://host:port?mode=… dial-in string, or null when host is unresolved.
+          description: >-
+            Assembled srt://host:port?mode=… (or, for a relay address,
+            srt://host:port?streamid=<id>) dial-in string, or null when unresolved.
         host:
           type: string
           nullable: true
           description: Resolved SRT host external callers dial, or null when unresolved.
         port:
           type: integer
-          description: SRT port parsed from the authored bind URI.
+          nullable: true
+          description: >-
+            SRT port parsed from the authored bind URI; for a relay address the
+            relay's public port, or null when that is unknown.
         mode:
           type: string
           enum: [caller, listener]
-          description: The SRT mode the EXTERNAL side should use (inverse of the authored mode).
+          description: The SRT mode the EXTERNAL side should use (inverse of the authored mode; always caller for a relay).
         source:
           type: string
-          enum: [authored-host, srt-public-host, strom-host, unknown]
+          enum: [authored-host, srt-public-host, strom-host, srt-relay, unknown]
           description: Provenance of the resolved host.
+        streamid:
+          type: string
+          description: Relay addresses only — the streamid the external side must use.
+        relay:
+          type: string
+          description: >-
+            Relay addresses only — the relay's name (`default` when the address has no
+            `@<relay>`).
         reason:
           type: string
-          enum: [srt-host-not-configured, srt-host-not-loopback-reachable, strom-url-not-parseable]
-          description: Present only when `uri` is null — why the host could not be resolved.
+          enum: [srt-host-not-configured, srt-host-not-loopback-reachable, strom-url-not-parseable, srt-relay-not-configured, srt-relay-unknown, srt-relay-unreachable, srt-relay-public-unknown]
+          description: >-
+            Present only when `uri` is null — why the address could not be resolved.
+            `srt-relay-not-configured`: Strom reports no SRT relay (or is an older Strom
+            without capabilities). `srt-relay-unknown`: Strom does not report a relay of
+            this name; the names it has are in server-info `srt.relays`.
+            `srt-relay-unreachable`: Strom could not be asked (or has not answered yet), and
+            the relay is not among the last known ones. `srt-relay-public-unknown`: Strom
+            reports the relay, but its public address is not a usable host:port.
+        warning:
+          type: string
+          enum: [srt-listener-unsupported, srt-rendezvous-unsupported, srt-port-outside-strom-ports]
+          description: >-
+            Reported, never enforced: the address is still stored and resolved, and
+            create (201) and PATCH (200) responses carry it too. `srt-listener-unsupported`
+            / `srt-rendezvous-unsupported`: Strom reports (server-info `srt.modes`) that
+            the mode this address needs cannot work on this Strom: a listener (hostless
+            `srt://:PORT`, or `mode=listener`) or a rendezvous address.
+            `srt-port-outside-strom-ports`: a listener whose port is outside every span in
+            server-info `srt.ports` (the last known ones while Strom is unreachable);
+            only when no legacy port reservation is active (`srtPorts` null) and Strom
+            reports a port list. One value: an unsupported mode wins over the port.
+            Absent when nothing applies or Strom's capabilities are not known.
 
     OutputInput:
       type: object
@@ -520,15 +994,38 @@ components:
           $ref: '#/components/schemas/OutputType'
         url:
           type: string
+          description: SRT outputs. Refused (400) on a `tams` output.
+        connectionId:
+          type: string
+          description: >-
+            `recording`: optional storage connection (an `s3` one). `tams`:
+            required, a stored `kind: tams` storage connection (`default` is the
+            env S3 store and is refused). Refused (400) on any other type.
+        tams:
+          allOf:
+            - $ref: '#/components/schemas/TamsOutputSettings'
+          description: '`tams` outputs only (400 on any other type).'
 
     OutputPatch:
       type: object
+      description: '`outputType` cannot be changed.'
       properties:
         name:
           type: string
           minLength: 1
         url:
           type: string
+          description: SRT outputs. Refused (400) on a `tams` output.
+        connectionId:
+          type: string
+          description: >-
+            Re-point a `recording` output (to an `s3` connection) or a `tams`
+            output (to another `kind: tams` connection). Refused (400) on any
+            other type.
+        tams:
+          allOf:
+            - $ref: '#/components/schemas/TamsOutputSettingsPatch'
+          description: '`tams` outputs only (400 on any other type).'
 
     # ── Production Config ────────────────────────────────────────────────────────
 
@@ -567,6 +1064,751 @@ components:
           minLength: 1
         values:
           $ref: '#/components/schemas/ConfigValues'
+
+    # ── Config files (OL-78, issues #636–#639) ─────────────────────────────────
+
+    ConfigFileEnvelope:
+      type: object
+      description: >-
+        Fields every Open Live config file starts with (OL-78, #636). A file
+        never holds a secret: each secret field is written as `secretSet`
+        (`whipKeySet` for the intercom connection's WHIP key), and the SRT
+        `passphrase=` parameter is removed from a source's `address` and an SRT
+        output's `url`, which get `passphraseSet` instead. Runtime state is not
+        written (status, tally, Strom flow and block ids, WHEP/WHIP/SRT output
+        URLs, active recordings, activation warnings, intercom production id,
+        health and heartbeat data), nor recordings, GPU usage, guest invites
+        and sessions, or encryption keys. Each item keeps its exported id as
+        `ref`; every reference inside a file points at a `ref` in the same
+        file. Ids are not reused on restore.
+      required: [format, schemaVersion, kind, exportedAt, openLiveVersion, sections]
+      properties:
+        format:
+          type: string
+          const: open-live-config
+        schemaVersion:
+          type: integer
+          description: File schema version. This server writes and reads `1`; a higher version is refused on import.
+          example: 1
+        kind:
+          type: string
+          enum: [io, production]
+        exportedAt:
+          type: string
+          format: date-time
+        openLiveVersion:
+          type: string
+          description: Version of the server that wrote the file.
+
+    ConfigSection:
+      type: string
+      description: >-
+        TAMS has no section of its own (OL-82, `tams-storage-output.md` §6): a
+        TAMS gateway is a `kind: tams` item in `storage` and a `tams` output is
+        in `outputs`. `sections=tams` on export is a 400.
+      enum: [sources, gateways, storage, intercom, graphics, outputs, recordings]
+
+    ConfigClipItem:
+      type: object
+      description: >-
+        A clip source's reference (see `ClipReference`) with the storage
+        connection id replaced by `storageRef`.
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [url, s3, tams]
+        url:
+          type: string
+          description: '`url` only.'
+        bucket:
+          type: string
+          description: '`s3` only.'
+        key:
+          type: string
+          description: '`s3` only.'
+        storageRef:
+          type: string
+          description: '`s3` only: `ref` of a storage connection in the file. Absent = the default (env) storage.'
+        store:
+          type: string
+          description: '`tams` only.'
+        flowId:
+          type: string
+          description: '`tams` only.'
+        timerange:
+          type: string
+
+    ConfigSourceItem:
+      type: object
+      required: [ref, name, streamType]
+      properties:
+        ref:
+          type: string
+        name:
+          type: string
+        streamType:
+          $ref: '#/components/schemas/StreamType'
+        address:
+          type: string
+          description: Absent for a clip source (see `clip`). SRT/EFP addresses have the `passphrase=` parameter removed.
+        clip:
+          $ref: '#/components/schemas/ConfigClipItem'
+        passphraseSet:
+          type: boolean
+          description: SRT/EFP only. Whether the source has a passphrase, which must be entered again after a restore.
+        liveCamera:
+          type: boolean
+        latency:
+          type: integer
+        audioStreamIndex:
+          type: integer
+          minimum: 0
+        auth:
+          type: object
+          description: HTML sources only. The header value is never written (see `secretSet`); a profile's id and status are not written.
+          required: [mode]
+          properties:
+            mode:
+              type: string
+              enum: [header, profile]
+            header:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+        secretSet:
+          type: boolean
+          description: HTML header-auth sources only. Whether a header value is stored.
+        gatewayRef:
+          type: string
+          description: Gateway-registered sources only. `ref` of the gateway in the file.
+        gatewayInput:
+          type: string
+          description: Gateway-registered sources only. The gateway input the source came from, when known.
+
+    ConfigGatewayItem:
+      type: object
+      description: The per-gateway token is not written; a restored gateway is issued a new one.
+      required: [ref, name]
+      properties:
+        ref:
+          type: string
+        name:
+          type: string
+
+    ConfigStorageItem:
+      description: >-
+        A storage connection, a union on `kind` (OL-82 §6). `kind` is always
+        written; an item without it is read as `s3`. Matched on import per
+        kind: `s3` by endpoint + access key + default bucket, `tams` by
+        normalised `gatewayUrl`; another connection of the same kind with the
+        same name is the fallback (a conflict). A connection never matches one
+        of the other kind.
+      oneOf:
+        - $ref: '#/components/schemas/ConfigS3StorageItem'
+        - $ref: '#/components/schemas/ConfigTamsStorageItem'
+      discriminator:
+        propertyName: kind
+        mapping:
+          s3: '#/components/schemas/ConfigS3StorageItem'
+          tams: '#/components/schemas/ConfigTamsStorageItem'
+
+    ConfigS3StorageItem:
+      type: object
+      required: [ref, kind, name, endpoint, useSsl, region, accessKey, role, secretSet]
+      properties:
+        ref:
+          type: string
+        kind:
+          type: string
+          const: s3
+        name:
+          type: string
+        endpoint:
+          type: string
+        useSsl:
+          type: boolean
+        region:
+          type: string
+        accessKey:
+          type: string
+        defaultBucket:
+          type: string
+        role:
+          type: string
+          enum: [clip, recording, both]
+        secretSet:
+          type: boolean
+          description: Whether a secret key is stored.
+
+    ConfigTamsStorageItem:
+      type: object
+      description: >-
+        A TAMS gateway storage connection (OL-82). The static token is never
+        written (see `secretSet`); an imported connection is created without it
+        and listed in `needsSecret` (`token`). Checked on import like
+        `POST /api/v1/storage-connections` with `kind: tams`.
+      required: [ref, kind, name, gatewayUrl, authMode, secretSet]
+      properties:
+        ref:
+          type: string
+        kind:
+          type: string
+          const: tams
+        name:
+          type: string
+        gatewayUrl:
+          type: string
+        authMode:
+          type: string
+          enum: [osc, static]
+          description: Must equal the mode inferred from the gateway host (OL-84).
+        modeOverridden:
+          type: boolean
+          deprecated: true
+          description: Legacy (files saved before OL-84, e.g. v0.10.0). Accepted and ignored on import; never written.
+        oscServiceId:
+          type: string
+          description: '`osc` only.'
+        secretSet:
+          type: boolean
+          description: Whether a static token is stored.
+
+    ConfigIntercomItem:
+      type: object
+      description: The stored intercom connection. A connection set only through `INTERCOM_MANAGER_*` env vars is not written.
+      required: [ref, url, mode, modeOverridden, secretSet, whipKeySet]
+      properties:
+        ref:
+          type: string
+        url:
+          type: string
+        mode:
+          type: string
+          enum: [osc, direct]
+        modeOverridden:
+          type: boolean
+        secretSet:
+          type: boolean
+          description: Whether a manager API key is stored.
+        whipKeySet:
+          type: boolean
+          description: Whether a manager WHIP/WHEP key is stored.
+
+    ConfigGraphicItem:
+      type: object
+      required: [ref, name, url]
+      properties:
+        ref:
+          type: string
+        name:
+          type: string
+        url:
+          type: string
+
+    ConfigOutputItem:
+      type: object
+      required: [ref, name, outputType]
+      properties:
+        ref:
+          type: string
+        name:
+          type: string
+        outputType:
+          $ref: '#/components/schemas/OutputType'
+        url:
+          type: string
+          description: SRT outputs have the `passphrase=` parameter removed.
+        passphraseSet:
+          type: boolean
+          description: SRT outputs only. Whether the output has a passphrase.
+        rtmp:
+          type: object
+          description: RTMP outputs only. The stream key is never written (see `secretSet`).
+          required: [platform, ingestUrl]
+          properties:
+            platform:
+              type: string
+              enum: [youtube, twitch, facebook, custom]
+            ingestUrl:
+              type: string
+        secretSet:
+          type: boolean
+          description: RTMP outputs only. Whether a stream key is stored.
+        storageRef:
+          type: string
+          description: >-
+            Recording outputs: `ref` of an `s3` storage connection in the file;
+            absent = the default (env) storage. `tams` outputs: `ref` of a `tams`
+            storage connection in the file, required. A ref to the other kind
+            plans as `invalid`.
+        tams:
+          type: object
+          description: '`tams` outputs only (always written): the writing settings; an absent field is the instance default.'
+          properties:
+            segmentMs:
+              type: integer
+              minimum: 200
+              maximum: 10000
+            retentionS:
+              type: integer
+              description: 0 (keep everything) or 30 to 2592000.
+            container:
+              type: string
+              enum: [mpegts, mp4]
+            videoBitrateKbps:
+              type: integer
+              minimum: 500
+              maximum: 50000
+
+    ConfigSourceTarget:
+      type: object
+      description: >-
+        Points at a source: `sourceRef` (a source in the file) or
+        `builtinSource` (`Whip`, `__test1__`, `__test2__`: built-in sources
+        with no document, kept by id).
+      properties:
+        sourceRef:
+          type: string
+        builtinSource:
+          type: string
+
+    ConfigProductionItem:
+      type: object
+      required: [ref, name, sources, graphicAssignments, graphics, outputAssignments, pipConfigs, macros]
+      description: >-
+        One production's settings. A reference to a source, graphic or output
+        that no longer exists is left out, as activation leaves it out.
+      properties:
+        ref:
+          type: string
+        name:
+          type: string
+        values:
+          $ref: '#/components/schemas/ConfigValues'
+        sources:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/ConfigSourceTarget'
+              - type: object
+                required: [mixerInput]
+                properties:
+                  mixerInput:
+                    type: string
+                    example: video_in_0
+                  returnFeed:
+                    type: object
+                    properties:
+                      synced:
+                        type: string
+                        enum: [program, program-minus]
+                      lowLatency:
+                        type: boolean
+                  commentatorPreview:
+                    type: boolean
+                  record:
+                    type: string
+                    enum: ['off', transcode]
+        graphicAssignments:
+          type: array
+          items:
+            type: object
+            required: [graphicRef, dskInput]
+            properties:
+              graphicRef:
+                type: string
+              dskInput:
+                type: string
+                example: dsk_in_0
+        graphics:
+          type: array
+          description: The production's own overlays. `active` is not written; overlays restore as off.
+          items:
+            type: object
+            required: [ref, name, template, params]
+            properties:
+              ref:
+                type: string
+              name:
+                type: string
+              template:
+                type: string
+              params:
+                type: object
+                additionalProperties: true
+        outputAssignments:
+          type: array
+          items:
+            type: object
+            required: [outputRef]
+            properties:
+              outputRef:
+                type: string
+              feeds:
+                type: object
+                description: >-
+                  Always on the assignment of a `tams` output (OL-82 §3.3, §6):
+                  what it captures. Each source must be assigned to a pad of
+                  this production, else the file is refused (400); at most one
+                  `tams` output per production. Restored with this instance's
+                  source ids; `sources` absent there = none. On the assignment
+                  of a `recording` output (OL-86): `{ program: false }` only,
+                  written when the output does not record program; absent =
+                  program recorded. `sources` is refused there (400: use the
+                  source's `record`). Not valid on other outputs.
+                required: [program]
+                properties:
+                  program:
+                    type: boolean
+                  sources:
+                    type: array
+                    maxItems: 64
+                    items:
+                      $ref: '#/components/schemas/ConfigSourceTarget'
+        pipConfigs:
+          type: array
+          description: As stored. Zones and transforms use mixer input numbers from the template, not ids.
+          items:
+            type: object
+            required: [bg, zones]
+            properties:
+              bg:
+                type: [integer, 'null']
+              zones:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+              transforms:
+                type: object
+                additionalProperties: true
+        macros:
+          type: array
+          items:
+            type: object
+            required: [ref, slot, label, color, actions]
+            properties:
+              ref:
+                type: string
+              slot:
+                type: integer
+                minimum: 0
+                maximum: 7
+              label:
+                type: string
+              color:
+                type: string
+              actions:
+                type: array
+                items:
+                  allOf:
+                    - $ref: '#/components/schemas/ConfigSourceTarget'
+                    - type: object
+                      required: [type]
+                      properties:
+                        type:
+                          $ref: '#/components/schemas/MacroActionType'
+                        transitionType:
+                          type: string
+                        durationMs:
+                          type: integer
+                        overlayRef:
+                          type: string
+                          description: '`ref` of an overlay in this production''s `graphics`.'
+                        layer:
+                          type: integer
+                        visible:
+                          type: boolean
+        audioProcessing:
+          $ref: '#/components/schemas/AudioProcessing'
+
+    ConfigIoFile:
+      allOf:
+        - $ref: '#/components/schemas/ConfigFileEnvelope'
+        - type: object
+          description: >-
+            `kind: io`. One array per section in `sections`. `outputs` holds
+            every output except recording outputs, which are in `recordings`.
+            `gateways` and `storage` are also written, holding only those
+            items, when a section that is not ticked holds items an exported
+            item points at (a source's gateway; a clip source's or recording
+            output's storage connection). `intercom` has 0 or 1 item.
+          properties:
+            kind:
+              const: io
+            sections:
+              type: array
+              items:
+                $ref: '#/components/schemas/ConfigSection'
+            sources:
+              type: array
+              items:
+                $ref: '#/components/schemas/ConfigSourceItem'
+            gateways:
+              type: array
+              items:
+                $ref: '#/components/schemas/ConfigGatewayItem'
+            storage:
+              type: array
+              items:
+                $ref: '#/components/schemas/ConfigStorageItem'
+            intercom:
+              type: array
+              maxItems: 1
+              items:
+                $ref: '#/components/schemas/ConfigIntercomItem'
+            graphics:
+              type: array
+              items:
+                $ref: '#/components/schemas/ConfigGraphicItem'
+            outputs:
+              type: array
+              items:
+                $ref: '#/components/schemas/ConfigOutputItem'
+            recordings:
+              type: array
+              items:
+                $ref: '#/components/schemas/ConfigOutputItem'
+
+    ConfigProductionFile:
+      allOf:
+        - $ref: '#/components/schemas/ConfigFileEnvelope'
+        - type: object
+          description: >-
+            `kind: production`. `dependencies` holds a copy, in the I/O file
+            item shapes, of every source (assigned or used by a macro),
+            graphic, output and storage connection the production uses, and
+            the gateways its gateway-registered sources came from. `sections`
+            lists the dependency arrays.
+          required: [production, dependencies]
+          properties:
+            kind:
+              const: production
+            sections:
+              type: array
+              items:
+                type: string
+                enum: [sources, gateways, storage, graphics, outputs, recordings]
+            production:
+              $ref: '#/components/schemas/ConfigProductionItem'
+            dependencies:
+              type: object
+              required: [sources, gateways, storage, graphics, outputs, recordings]
+              properties:
+                sources:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/ConfigSourceItem'
+                gateways:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/ConfigGatewayItem'
+                storage:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/ConfigStorageItem'
+                graphics:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/ConfigGraphicItem'
+                outputs:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/ConfigOutputItem'
+                recordings:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/ConfigOutputItem'
+
+    ConfigFile:
+      oneOf:
+        - $ref: '#/components/schemas/ConfigIoFile'
+        - $ref: '#/components/schemas/ConfigProductionFile'
+      discriminator:
+        propertyName: kind
+        mapping:
+          io: '#/components/schemas/ConfigIoFile'
+          production: '#/components/schemas/ConfigProductionFile'
+
+    ConfigItemKind:
+      type: string
+      enum: [source, gateway, storage, intercom, graphic, output, recording]
+
+    ConfigImportPlan:
+      type: object
+      description: >-
+        Dry run of an import (OL-78b, #638). Changes nothing. One line per item
+        in the file.
+      required: [warnings, items]
+      properties:
+        warnings:
+          type: array
+          description: E.g. unknown fields in the file, which are ignored.
+          items:
+            type: string
+        items:
+          type: array
+          items:
+            type: object
+            required: [kind, ref, name, status]
+            properties:
+              kind:
+                $ref: '#/components/schemas/ConfigItemKind'
+              ref:
+                type: string
+              name:
+                type: string
+                description: The item's name (intercom, which has none, its URL).
+              status:
+                type: string
+                enum: [new, identical, conflict, invalid]
+                description: >-
+                  `identical`: the same item with the same settings exists and
+                  is reused. `conflict`: the same item with other settings, or
+                  another item with the same name. `invalid`: fails validation
+                  or points at a `ref` that is not in the file. `new`: no match.
+              existingId:
+                type: string
+                description: '`identical` / `conflict`: id of the matching item on this instance.'
+              differingFields:
+                type: array
+                description: '`conflict` only.'
+                items:
+                  type: string
+              reason:
+                type: string
+                description: '`invalid` only.'
+              needsSecret:
+                type: array
+                description: >-
+                  Items to create, or matched items (`identical` / `conflict`)
+                  missing that secret. Secret fields to enter after apply, for
+                  items whose `secretSet` / `passphraseSet` / `whipKeySet` is
+                  true in the file and, for a matched item, false on this
+                  instance. E.g.
+                  `passphrase`, `auth.header.value`, `secretKey`, `token`
+                  (a `tams` storage connection), `rtmp.streamKey`, `apiKey`,
+                  `whipKey`.
+                items:
+                  type: string
+        production:
+          type: object
+          description: Production files only.
+          required: [ref, name, nameTaken]
+          properties:
+            ref:
+              type: string
+            name:
+              type: string
+            nameTaken:
+              type: boolean
+            existingId:
+              type: string
+              description: The production with the same name, when `nameTaken`.
+            existingActive:
+              type: boolean
+              description: Whether that production is activating or active.
+
+    ConfigImportApplyRequest:
+      type: object
+      description: Apply an import (OL-78c, #639).
+      required: [file]
+      properties:
+        file:
+          $ref: '#/components/schemas/ConfigFile'
+        resolutions:
+          type: object
+          description: Choice per conflicting item, keyed by `ref`. Default `keepExisting`.
+          additionalProperties:
+            type: string
+            enum: [keepExisting, replace, keepBoth]
+        production:
+          type: object
+          description: Production files only.
+          properties:
+            mode:
+              type: string
+              enum: [new, replace]
+              default: new
+              description: >-
+                `new` creates a production (" (restored)" added when the name is
+                taken). `replace` replaces the settings of `targetId`; 409 while
+                that production is activating or active.
+            targetId:
+              type: string
+              description: 'Required with `mode: replace`.'
+
+    ConfigImportApplyEntry:
+      type: object
+      required: [kind, ref]
+      properties:
+        kind:
+          type: string
+          enum: [source, gateway, storage, intercom, graphic, output, recording, production]
+        ref:
+          type: string
+        id:
+          type: string
+          description: The id on this instance the `ref` now maps to.
+        name:
+          type: string
+          description: The item's name on this instance (for `renamed`, the new name).
+
+    ConfigImportApplyResult:
+      type: object
+      description: >-
+        Result of an apply (OL-78c, #639). All or nothing: on any failure the
+        apply is rolled back and an error is returned instead.
+      required: [created, reused, replaced, renamed, skipped, refMap, needsSecret]
+      properties:
+        created:
+          type: array
+          description: Every item this apply created, including those also listed in `renamed`.
+          items:
+            $ref: '#/components/schemas/ConfigImportApplyEntry'
+        reused:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConfigImportApplyEntry'
+        replaced:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConfigImportApplyEntry'
+        renamed:
+          type: array
+          description: Items created under a new name (`keepBoth`, or a taken production name).
+          items:
+            $ref: '#/components/schemas/ConfigImportApplyEntry'
+        skipped:
+          type: array
+          description: Conflicts resolved `keepExisting`; the file's references point at the existing item.
+          items:
+            $ref: '#/components/schemas/ConfigImportApplyEntry'
+        refMap:
+          type: object
+          description: >-
+            The id on this instance for every `ref` in the file, including the production, its
+            overlays and its macros.
+          additionalProperties:
+            type: string
+        needsSecret:
+          type: array
+          description: Items created without their secrets; set them through the item's existing PATCH/PUT endpoint.
+          items:
+            type: object
+            required: [kind, id, fields]
+            properties:
+              kind:
+                $ref: '#/components/schemas/ConfigItemKind'
+              id:
+                type: string
+              fields:
+                type: array
+                items:
+                  type: string
 
     # ── Macro ────────────────────────────────────────────────────────────────────
 
@@ -678,12 +1920,20 @@ components:
             lowLatency:
               type: boolean
               default: false
+        commentatorPreview:
+          type: boolean
+          description: >-
+            Present (true) when the source has a commentator preview: an extra
+            WHEP output of the source fed from its input block, before its time
+            offsets and outside the mixer, built at activation. SRT, EFP and
+            clip sources only.
         record:
           type: string
           enum: ['off', transcode, passthrough]
           description: >-
-            Record this input to its own files beside the program recording
-            (OL-32): `transcode` re-encodes the input as it arrived (before the
+            Record this input to its own files (OL-32), with or without a
+            program recording (OL-86: a `recording` output with
+            `feeds.program: false` records only inputs): `transcode` re-encodes the input as it arrived (before the
             lipsync offset) to H.264 + AAC. Absent = `off`; `off` is stored as
             absent. `passthrough` is reserved and refused with 400
             `record-mode-unsupported`. Only WHIP, SRT and EFP sources can be
@@ -779,6 +2029,74 @@ components:
       properties:
         outputId:
           type: string
+        feeds:
+          description: >-
+            `OutputFeeds` on a `tams` assignment; `ProgramFeeds` on a
+            `recording` one, stored only as `{ program: false }` (absent =
+            program recorded, OL-86); absent on every other output.
+          oneOf:
+            - $ref: '#/components/schemas/OutputFeeds'
+            - $ref: '#/components/schemas/ProgramFeeds'
+
+    ProgramFeeds:
+      type: object
+      description: >-
+        The program-only flag of a `recording` output assignment (OL-86,
+        open-live#671): whether the output records program. With `false` no
+        program recorder is built, and the inputs set to record (the source's
+        `record`) still record and upload to this output's storage connection.
+        Stored only when `false`; absent = `true`, so assignments made before
+        it record program. Has no `sources`: the inputs a recording output
+        records are chosen with each source's `record`.
+      required: [program]
+      properties:
+        program:
+          type: boolean
+
+    OutputFeeds:
+      type: object
+      description: >-
+        What a multi-feed output (`tams` today) receives from the production
+        (OL-82, `docs/specs/tams-storage-output.md` §3.3): the program and/or
+        any of the production's sources. Only on assignments of a `tams`
+        output, where it is always stored with the defaults filled in
+        (`program: true`, `sources: []`). Read at activation. A source id
+        leaves `sources` in the same write that removes it from the
+        production's last pad.
+      required: [program, sources]
+      properties:
+        program:
+          type: boolean
+        sources:
+          type: array
+          description: >-
+            Source ids (`SourceDoc._id` or a built-in id such as `Whip`,
+            `__test1__`), not mixer inputs, so swapping the source on a pad never
+            sends a different source into a ticked slot. Each must be assigned to
+            the production. De-duplicated in the given order. A source on several
+            pads is captured once, on the lowest pad with a tap.
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
+
+    OutputFeedsInput:
+      type: object
+      description: >-
+        `feeds` in a request; an omitted field keeps the stored value (or the
+        default). On a `recording` output only `program` is accepted;
+        `sources` there is refused with 400 (use the source's `record`).
+      properties:
+        program:
+          type: boolean
+        sources:
+          type: array
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
 
     Pipeline:
       type: object
@@ -898,6 +2216,9 @@ components:
         - $ref: '#/components/schemas/AudioStreamNotAppliedWarning'
         - $ref: '#/components/schemas/InputRecordingInputsWarning'
         - $ref: '#/components/schemas/InputRecordingUnsupportedSourceWarning'
+        - $ref: '#/components/schemas/SourceMissingWarning'
+        - $ref: '#/components/schemas/TamsCaptureUnavailableWarning'
+        - $ref: '#/components/schemas/TamsCaptureSkippedWarning'
       discriminator:
         propertyName: type
         mapping:
@@ -907,13 +2228,58 @@ components:
           input-recording-no-output: '#/components/schemas/InputRecordingInputsWarning'
           input-recording-capped: '#/components/schemas/InputRecordingInputsWarning'
           input-recording-unsupported-source: '#/components/schemas/InputRecordingUnsupportedSourceWarning'
+          source-missing: '#/components/schemas/SourceMissingWarning'
+          tams-capture-unavailable: '#/components/schemas/TamsCaptureUnavailableWarning'
+          tams-capture-skipped: '#/components/schemas/TamsCaptureSkippedWarning'
+
+    TamsCaptureUnavailableWarning:
+      type: object
+      description: TAMS capture was asked for but is not built for this broadcast (OL-81, spec §4.4).
+      required: [type, reason, message]
+      properties:
+        type:
+          type: string
+          enum: [tams-capture-unavailable]
+        reason:
+          type: string
+          enum: [strom-capability-missing, connection-missing, connection-invalid, credential-unavailable, strom-refused]
+        message:
+          type: string
+
+    TamsCaptureSkippedWarning:
+      type: object
+      description: >-
+        Sources chosen in the `tams` assignment's `feeds` that this activation
+        leaves out (OL-82, `docs/specs/tams-storage-output.md` §5.2):
+        `not-in-flow` when none of the source's pads has a post-offset tap,
+        `capped` beyond `TAMS_MAX_INPUTS`.
+      required: [type, reason, sourceIds, mixerInputs, message]
+      properties:
+        type:
+          type: string
+          enum: [tams-capture-skipped]
+        reason:
+          type: string
+          enum: [capped, not-in-flow]
+        sourceIds:
+          type: array
+          items:
+            type: string
+        mixerInputs:
+          type: array
+          description: The pads concerned.
+          items:
+            type: string
+        message:
+          type: string
 
     InputRecordingInputsWarning:
       type: object
       description: >-
         Inputs set to record that this activation does not record (OL-32).
         `input-recording-unavailable`: this Strom has no Live Recorder (or
-        RECORDING_BLOCK=recorder); program still records. `input-recording-no-output`:
+        RECORDING_BLOCK=recorder); program still records unless the recording
+        output has `feeds.program: false`. `input-recording-no-output`:
         the production has no `recording` output. `input-recording-capped`: more
         recorded inputs than RECORDING_MAX_INPUTS; `mixerInputs` lists the ones
         skipped (the first N by pad number record). Never raised for a
@@ -927,6 +2293,24 @@ components:
           type: array
           items:
             type: string
+        message:
+          type: string
+
+    SourceMissingWarning:
+      type: object
+      description: >-
+        An input assigned to a source that no longer exists (the source was
+        deleted while assigned). The slot is left out of the live flow: no
+        mixer input, no multiview tile, no `mixerInputMap` entry (#633).
+      required: [type, mixerInput, sourceId, message]
+      properties:
+        type:
+          type: string
+          enum: [source-missing]
+        mixerInput:
+          type: string
+        sourceId:
+          type: string
         message:
           type: string
 
@@ -1009,23 +2393,38 @@ components:
           enum: [available, unavailable]
         reason:
           type: string
-          enum: [no-live-flow, strom-probe-unsupported]
-          description: Present when `discovery` is `unavailable`.
+          enum: [no-live-flow, stream-type-unsupported, no-signal, strom-unreachable]
+          description: >-
+            Present when `discovery` is `unavailable`.
+            `no-live-flow`: the source is not in an active production, or that
+            production has no Strom flow yet.
+            `stream-type-unsupported`: not an `srt` (MPEG-TS) source.
+            `no-signal`: Strom reports the flow as not running, or no audio
+            stream has been negotiated on the source's input yet.
+            `strom-unreachable`: Strom could not be reached or refused the request.
         streams:
           type: array
           nullable: true
-          description: Derived at read time, never persisted. `null` when discovery is unavailable.
+          description: >-
+            Derived at read time from the live flow's negotiated pad caps, never
+            persisted. Ordered by audio-stream index (the `audioStreamIndex`
+            numbering). `null` when discovery is unavailable.
           items:
             type: object
+            required: [index]
             properties:
               index:
                 type: integer
-              codec:
-                type: string
+                minimum: 0
               channels:
                 type: integer
+                description: Channel count of the decoded stream, when the caps state it.
+              codec:
+                type: string
+                description: Reserved; not reported yet (decoded caps do not carry it).
               language:
                 type: string
+                description: Reserved; not reported yet (decoded caps do not carry it).
 
     Production:
       type: object
@@ -1105,12 +2504,136 @@ components:
             Cleared when a new activation starts or activation fails.
           items:
             $ref: '#/components/schemas/ActivationWarning'
+        tamsCaptureState:
+          $ref: '#/components/schemas/TamsCaptureState'
+        tamsCaptureRun:
+          type: object
+          description: >-
+            What the running activation built for TAMS capture (OL-81). Set on
+            activate, cleared on deactivate. Internal block ids are not returned.
+          properties:
+            outputId:
+              type: string
+              description: >-
+                The `tams` output this run writes for (OL-82). Absent only on a
+                run built before the upgrade.
+            connectionId:
+              type: string
+              description: 'The `kind: tams` storage connection the run writes to.'
+            segmentMs:
+              type: integer
+            credential:
+              type: string
+              enum: [n/a, pushed, pending]
+            flows:
+              type: array
+              items:
+                type: object
+                properties:
+                  role:
+                    type: string
+                    enum: [pgm, iso]
+                  sourceId:
+                    type: string
+                    nullable: true
+                  mixerInput:
+                    type: string
+                    nullable: true
+                  tamsKey:
+                    type: string
+                  label:
+                    type: string
         createdAt:
           type: string
           format: date-time
         updatedAt:
           type: string
           format: date-time
+
+    TamsCaptureState:
+      type: string
+      enum: ['off', unavailable, capturing, degraded]
+      description: >-
+        TAMS capture state (OL-81, spec §3.2): `off` (not active, or capture
+        not asked for), `unavailable` (active, capture asked for, not built),
+        `capturing` (every flow writing), `degraded` (at least one flow not
+        writing; a flow is `starting` until its first segment).
+
+    TamsCaptureStatus:
+      type: object
+      required: [state, reason, segmentMs, connectionId, outputId, flows]
+      properties:
+        state:
+          $ref: '#/components/schemas/TamsCaptureState'
+        reason:
+          type: string
+          nullable: true
+          description: '`unavailable`: the `tams-capture-unavailable` warning reason, when one was recorded.'
+        segmentMs:
+          type: integer
+          nullable: true
+        connectionId:
+          type: string
+          nullable: true
+        outputId:
+          type: string
+          nullable: true
+          description: The `tams` output the run writes for, or the assigned one (OL-82).
+        flows:
+          type: array
+          description: >-
+            Per captured flow, from Strom's `TamsSegmentRegistered` / `TamsError`
+            events (kept in memory; empty after a restart until the next event).
+            `capturing` needs every flow `writing`; anything else is `degraded`.
+          items:
+            $ref: '#/components/schemas/TamsCaptureFlowStatus'
+
+    TamsCaptureFlowStatus:
+      type: object
+      description: >-
+        One captured flow's runtime state (spec tams-capture.md §3.2). `starting`
+        until the first registered segment (for at most max(3 × segmentMs, 5000) ms
+        after the production went active or open-live started listening, then
+        `stalled`); `writing` while the newest registered segment is younger than
+        max(3 × segmentMs, 5000) ms; `stalled` after that; `error` when the newest
+        event for the block is a `TamsError` (for example the gateway's storage
+        refusing every write).
+      required: [role, sourceId, mixerInput, tamsKey, label, tamsFlowId, lastSegmentEnd, lastSegmentAt, state, lastError]
+      properties:
+        role:
+          type: string
+          enum: [pgm, iso]
+        sourceId:
+          type: string
+          nullable: true
+        mixerInput:
+          type: string
+          nullable: true
+        tamsKey:
+          type: string
+        label:
+          type: string
+        tamsFlowId:
+          type: string
+          nullable: true
+          description: TAMS flow id from the newest `TamsSegmentRegistered`.
+        lastSegmentEnd:
+          type: string
+          nullable: true
+          description: End of the newest registered segment's timerange, `<sec>:<ns>`.
+          example: '1795950000:500000000'
+        lastSegmentAt:
+          type: string
+          format: date-time
+          nullable: true
+        state:
+          type: string
+          enum: [starting, writing, stalled, error]
+        lastError:
+          type: string
+          nullable: true
+          maxLength: 500
+          description: The newest `TamsError` text while `state` is `error`, else null.
 
     ProductionInput:
       type: object
@@ -1157,6 +2680,65 @@ components:
           type: string
         statusCode:
           type: integer
+
+    OutputAssignmentError:
+      type: object
+      description: >-
+        Error body of the output-assignment writes (POST /productions/{id}/outputs,
+        PATCH /productions/{id}/outputs/{outputId}). `reason` is present only on a
+        refusal that has one.
+      required: [error, statusCode]
+      properties:
+        error:
+          type: string
+        statusCode:
+          type: integer
+        reason:
+          type: string
+          enum: [tams-cap-reached]
+          description: >-
+            `tams-cap-reached` (409, OL-89): the `tams` assignment's `feeds.sources`
+            would hold more sources than TAMS_MAX_INPUTS (default 8); on PATCH only
+            when the list adds a source not already stored. The message
+            names the number (`At most N inputs can be captured to TAMS per
+            production`), or says `Capturing inputs to TAMS is turned off on this
+            instance` when TAMS_MAX_INPUTS is 0. The stored assignment is unchanged.
+
+    SrtRelayError:
+      type: object
+      description: >-
+        422 body when a relay address names a relay Strom definitely does not have.
+        Other 422s on the same route carry only `error` and `statusCode`.
+      required: [error, statusCode]
+      properties:
+        error:
+          type: string
+        statusCode:
+          type: integer
+        code:
+          type: string
+          enum: [srt-relay-not-configured, srt-relay-unknown]
+          description: >-
+            `srt-relay-not-configured`: Strom reports no SRT relay (or is an older Strom
+            without capabilities). `srt-relay-unknown`: no relay of the name after `@`
+            (or `default`, without `@`).
+        relays:
+          type: array
+          items:
+            type: string
+          description: The relay names Strom reports (empty for `srt-relay-not-configured`).
+
+    SrtRelayEndpoint:
+      type: object
+      required: [name, public]
+      properties:
+        name:
+          type: string
+          pattern: '^[a-z0-9-]{1,32}$'
+          description: The relay's name, used as `srt+relay://<id>@<name>` (`default` needs no `@`).
+        public:
+          type: string
+          description: The relay's public host:port that outside SRT callers dial.
 
     RecordingDeleteError:
       type: object
@@ -1337,7 +2919,7 @@ components:
 
     GuestJoinResult:
       type: object
-      required: [guestId, returnOnly, feeds, modes, defaultMode, returnMode]
+      required: [guestId, returnOnly, feeds, previews, modes, defaultMode, returnMode]
       properties:
         guestId:
           type: string
@@ -1369,6 +2951,24 @@ components:
                 type: string
               video:
                 type: boolean
+        previews:
+          type: array
+          description: >-
+            Commentator previews of this production: undelayed WHEP feeds of the
+            sources marked `commentatorPreview`, taken before their time offsets.
+            Empty unless the production is active.
+          items:
+            type: object
+            required: [mixerInput, label, url]
+            properties:
+              mixerInput:
+                type: string
+              label:
+                type: string
+                description: The source's display name (falls back to the mixerInput).
+              url:
+                type: string
+                description: Guest-scoped WHEP URL (`/api/v1/guests/{inviteId}/previews/{mixerInput}/whep`).
         modes:
           type: array
           items:
@@ -1380,7 +2980,44 @@ components:
           enum: [program, program-minus]
         intercomLine:
           type: object
-          description: Present only when an Open Intercom talkback line is provisioned (later sub-issue).
+          description: >-
+            The guest slot's Open Intercom talkback line (one line per slot, named
+            `guest-<mixerInput>`, reused on rejoin and by the slot's next
+            occupant). Present only when intercom is configured and the line was
+            provisioned or reused. Absent when intercom is unconfigured or the
+            intercom manager failed (unreachable, error, unexpected response):
+            join still succeeds, without talkback (issue #598).
+          required: [id, productionId, name]
+          properties:
+            id:
+              type: string
+              description: intercom-manager line id.
+            productionId:
+              type: string
+              description: intercom-manager production id grouping this production's lines.
+            name:
+              type: string
+              description: Line name on the intercom manager (`guest-<mixerInput>`).
+        talkback:
+          type: object
+          description: >-
+            Server-built talkback proxy URLs (guest-talkback spec §3.4, issue
+            #599). Present exactly when `intercomLine` is (a line was
+            provisioned or reused); the guest page shows talkback only when it
+            is present. Clients never build these URLs.
+          required: [whepUrl]
+          properties:
+            whipUrl:
+              type: string
+              format: uri
+              description: >-
+                `<base>/api/v1/guests/{inviteId}/talkback/whip` — publish the
+                guest's talkback mic into the line. Absent on a return-only slot
+                (the guest only listens).
+            whepUrl:
+              type: string
+              format: uri
+              description: '`<base>/api/v1/guests/{inviteId}/talkback/whep` — listen to the line.'
         iceServers:
           type: array
           description: >-
@@ -1488,8 +3125,25 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [stromHost, srtPorts, srtPortState]
+                required: [stromHost, srtPorts, srtPortState, srt, recording]
                 properties:
+                  recording:
+                    type: object
+                    required: [maxInputs]
+                    description: >-
+                      Per-production input-recording limit (OL-89), so a client can
+                      show it without trying to exceed it.
+                    properties:
+                      maxInputs:
+                        type: integer
+                        minimum: 0
+                        maximum: 16
+                        description: >-
+                          RECORDING_MAX_INPUTS (default 8): the most inputs one
+                          production may record to their own files (`record:
+                          "transcode"`). `0` means input recording is turned off;
+                          every enable returns 409 `record-cap-reached`. The TAMS
+                          limit is `maxInputs` on GET /api/v1/outputs/tams-defaults.
                   stromHost:
                     type: string
                     description: Hostname of the Strom media server
@@ -1516,6 +3170,68 @@ paths:
                       enforced and Strom is re-checked every 10 min; `disabled` — turned off
                       via STROM_PORT_LEASE_DISABLED, or Strom has no port pool configured;
                       ports are not enforced.
+                  srt:
+                    type: object
+                    required: [state, modes, relays, inboundReachable, ports]
+                    description: >-
+                      What SRT can do on this Strom, from Strom's GET /api/capabilities.
+                      Served from a cache refreshed in the background (~30 s, ~5 s after a
+                      failure), so this endpoint never waits on Strom. Offer only the
+                      directions whose mode is true (reported, never enforced by the API:
+                      a listener address on a Strom that reports `listener: false` is still
+                      accepted, with `connect.warning`). Offer `srt+relay://auto[@<name>]`
+                      only when `relays` is non-empty, with a picker when there is more than
+                      one. Strom's own host for listener addresses is resolved as before
+                      (authored host, then SRT_PUBLIC_HOST, then the STROM_URL host).
+                    properties:
+                      state:
+                        type: string
+                        enum: [ok, unsupported, unreachable, unknown]
+                        description: >-
+                          `ok`: Strom answered the last check. `unsupported`: an older Strom
+                          without GET /api/capabilities (404): every mode, no relay.
+                          `unreachable`: the last check failed; the values are the last known
+                          ones (every mode and no relay if none). `unknown`: Strom has not
+                          answered yet since startup: every mode, no relay.
+                      modes:
+                        type: object
+                        required: [listener, caller, rendezvous]
+                        description: SRT modes that can work on this Strom (true unless Strom says false).
+                        properties:
+                          listener:
+                            type: boolean
+                            description: Strom binds a port and the outside party dials it (needs inbound reachability).
+                          caller:
+                            type: boolean
+                            description: Strom dials the outside party.
+                          rendezvous:
+                            type: boolean
+                            description: Both sides dial each other (needs inbound reachability).
+                      relays:
+                        type: array
+                        description: >-
+                          The SRT relays Strom can use, `default` first. Empty when none is
+                          configured (or not known). Never the relays' internal addresses.
+                        items:
+                          $ref: '#/components/schemas/SrtRelayEndpoint'
+                      inboundReachable:
+                        type: boolean
+                        nullable: true
+                        description: Whether a port Strom binds can be reached from outside; null when not known.
+                      ports:
+                        type: array
+                        nullable: true
+                        description: >-
+                          Strom's STROM_PORTS as inclusive spans; null for any port (or not
+                          known). Separate from `srtPorts` (this instance's legacy reservation).
+                        items:
+                          type: object
+                          required: [first, last]
+                          properties:
+                            first:
+                              type: integer
+                            last:
+                              type: integer
 
   /api/v1/reconnect:
     post:
@@ -1587,11 +3303,21 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '422':
-          description: Hostless SRT listener port is outside this instance's leased range (see /api/v1/server-info)
+          description: >-
+            Hostless SRT listener port is outside this instance's leased range (see
+            /api/v1/server-info), or the address is an SRT relay address
+            (`srt+relay://`) naming a relay Strom definitely does not have: none at all
+            (`code: srt-relay-not-configured`) or none of that name
+            (`code: srt-relay-unknown`, `relays` lists the names it has). (While Strom
+            cannot be asked, relay addresses are accepted and `connect.reason` is
+            `srt-relay-unreachable`.) SRT modes, and a listener port outside Strom's
+            reported `srt.ports`, are never refused: the 2xx response carries
+            `connect.warning` (`srt-listener-unsupported`, `srt-rendezvous-unsupported`,
+            `srt-port-outside-strom-ports`).
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/SrtRelayError'
         '409':
           description: >-
             Hostless SRT listener port is already held by another source or output, or no
@@ -1654,11 +3380,21 @@ paths:
         '404':
           description: Not found
         '422':
-          description: Hostless SRT listener port is outside this instance's leased range (see /api/v1/server-info)
+          description: >-
+            Hostless SRT listener port is outside this instance's leased range (see
+            /api/v1/server-info), or the address is an SRT relay address
+            (`srt+relay://`) naming a relay Strom definitely does not have: none at all
+            (`code: srt-relay-not-configured`) or none of that name
+            (`code: srt-relay-unknown`, `relays` lists the names it has). (While Strom
+            cannot be asked, relay addresses are accepted and `connect.reason` is
+            `srt-relay-unreachable`.) SRT modes, and a listener port outside Strom's
+            reported `srt.ports`, are never refused: the 2xx response carries
+            `connect.warning` (`srt-listener-unsupported`, `srt-rendezvous-unsupported`,
+            `srt-port-outside-strom-ports`).
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/SrtRelayError'
         '409':
           description: >-
             Hostless SRT listener port is already held by another source or output, or no
@@ -1693,9 +3429,12 @@ paths:
     get:
       summary: Discover a source's audio streams
       description: >-
-        Read-only (issue #515). Until Strom can report the stream list this
-        always returns `discovery: unavailable` with
-        `reason: strom-probe-unsupported` and `streams: null`.
+        Read-only (issues #515, #631). For an `srt` source in an active
+        production, lists the audio streams Strom has decoded on the source's
+        input (`GET /api/flows/{id}/pad-caps`), as `discovery: available` with
+        `streams` (`index`, `channels`). Otherwise returns
+        `discovery: unavailable`, `streams: null` and a `reason` naming the
+        cause. Discovery only works while the source is live in a production.
       operationId: getSourceAudioStreams
       tags: [Sources]
       responses:
@@ -1827,13 +3566,27 @@ paths:
               schema:
                 $ref: '#/components/schemas/Output'
         '400':
-          description: Validation error
+          description: >-
+            Validation error. On a `tams` output also: `connectionId is required on
+            a tams output`, `Storage connection not found`, `A tams output needs a
+            tams storage connection`, `tams is only valid on a tams output`,
+            `url is not valid on a tams output`, and out-of-range settings.
         '422':
-          description: Hostless SRT listener port is outside this instance's leased range (see /api/v1/server-info)
+          description: >-
+            Hostless SRT listener port is outside this instance's leased range (see
+            /api/v1/server-info), or the address is an SRT relay address
+            (`srt+relay://`) naming a relay Strom definitely does not have: none at all
+            (`code: srt-relay-not-configured`) or none of that name
+            (`code: srt-relay-unknown`, `relays` lists the names it has). (While Strom
+            cannot be asked, relay addresses are accepted and `connect.reason` is
+            `srt-relay-unreachable`.) SRT modes, and a listener port outside Strom's
+            reported `srt.ports`, are never refused: the 2xx response carries
+            `connect.warning` (`srt-listener-unsupported`, `srt-rendezvous-unsupported`,
+            `srt-port-outside-strom-ports`).
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Error'
+                $ref: '#/components/schemas/SrtRelayError'
         '409':
           description: >-
             Hostless SRT listener port is already held by another source or output, or no
@@ -1843,11 +3596,29 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
-          description: SRT port range not yet allocated from Strom — retry shortly
+          description: >-
+            SRT port range not yet allocated from Strom — retry shortly; or, for a
+            `tams` output, the database is unavailable
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+
+  /api/v1/outputs/tams-defaults:
+    get:
+      summary: Instance defaults, ranges and Strom capability for a tams output
+      description: >-
+        What a client needs to fill a `tams` output form before an output exists
+        (OL-82). Never 404.
+      operationId: getTamsOutputDefaults
+      tags: [Outputs]
+      responses:
+        '200':
+          description: Defaults, ranges and capability
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TamsOutputDefaults'
 
   /api/v1/outputs/{id}:
     parameters:
@@ -1881,19 +3652,40 @@ paths:
               $ref: '#/components/schemas/OutputPatch'
       responses:
         '200':
-          description: Updated output
+          description: >-
+            Updated output. A `tams` output may be edited while a production using
+            it is on air; the response then carries `appliesFrom: next-activation`.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Output'
-        '404':
-          description: Not found
-        '422':
-          description: Hostless SRT listener port is outside this instance's leased range (see /api/v1/server-info)
+        '400':
+          description: >-
+            Validation error, or a field that does not apply to the output's type
+            (`tams`, `rtmp`, `url`, `connectionId`), or a `connectionId` of the wrong
+            storage kind or not found.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '404':
+          description: Not found
+        '422':
+          description: >-
+            Hostless SRT listener port is outside this instance's leased range (see
+            /api/v1/server-info), or the address is an SRT relay address
+            (`srt+relay://`) naming a relay Strom definitely does not have: none at all
+            (`code: srt-relay-not-configured`) or none of that name
+            (`code: srt-relay-unknown`, `relays` lists the names it has). (While Strom
+            cannot be asked, relay addresses are accepted and `connect.reason` is
+            `srt-relay-unreachable`.) SRT modes, and a listener port outside Strom's
+            reported `srt.ports`, are never refused: the 2xx response carries
+            `connect.warning` (`srt-listener-unsupported`, `srt-rendezvous-unsupported`,
+            `srt-port-outside-strom-ports`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SrtRelayError'
         '409':
           description: >-
             Hostless SRT listener port is already held by another source or output, or no
@@ -2183,6 +3975,224 @@ paths:
         '404':
           description: Not found
 
+  # ── Config files (OL-78) ─────────────────────────────────────────────────────
+
+  /api/v1/config/export:
+    get:
+      summary: Export the I/O setup as a config file
+      description: |
+        Returns an I/O config file (`kind: io`) with one array per requested section. Secrets are
+        never written (`secretSet` / `passphraseSet` instead) and runtime state is left out; see
+        `ConfigFileEnvelope`. OL-78a, issue #637.
+      operationId: exportIoConfig
+      tags: [Config files]
+      parameters:
+        - name: sections
+          in: query
+          required: false
+          description: Comma-separated sections (may also be repeated). All sections when missing.
+          schema:
+            type: string
+            example: sources,outputs
+      responses:
+        '200':
+          description: The I/O config file
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigIoFile'
+        '400':
+          description: An unknown section, or an empty list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Database unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/productions/{id}/config/export:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      summary: Export a production as a config file
+      description: |
+        Returns a production config file (`kind: production`): the production's settings plus a copy
+        of every source, graphic, output and storage connection it uses in `dependencies`. Every
+        reference resolves to a `ref` in the same file. OL-78a, issue #637.
+      operationId: exportProductionConfig
+      tags: [Config files]
+      responses:
+        '200':
+          description: The production config file
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigProductionFile'
+        '404':
+          description: Production not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Database unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/config/import/plan:
+    post:
+      summary: Plan a config file import (dry run)
+      description: |
+        OL-78b (issue #638). Changes nothing. Items match existing ones by type: source by stream
+        type + address with the passphrase removed (clip: storage connection + object reference;
+        gateway-registered: gateway name + input); output by type + URL with the passphrase
+        removed (RTMP: platform + ingest URL); graphic by URL; storage connection by endpoint +
+        access key + default bucket; intercom is always the single connection; gateway by name. An
+        item with an empty identity value (a WHIP source's empty address, a WHEP or recording
+        output with no URL) matches by type + name. A `passphrase=` left in a file's SRT address
+        or URL is removed before matching and comparing, and counts as `passphraseSet`. Settings
+        are compared on the file item shape, so `differingFields` uses its field names (`url`,
+        `rtmp.ingestUrl`, `clip.timerange`, …); a reference (`gatewayRef`, `storageRef`,
+        `clip.storageRef`) differs when it resolves to another item on this instance. The secret
+        markers (`secretSet`, `passphraseSet`, `whipKeySet`) are not settings: they never make an
+        item a `conflict`, and a secret the file has but the matched item lacks is listed in
+        `needsSecret`.
+      operationId: planConfigImport
+      tags: [Config files]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigFile'
+      responses:
+        '200':
+          description: The plan
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigImportPlan'
+        '400':
+          description: >-
+            Not an `open-live-config` file, a `schemaVersion` above the server's (the message names
+            both), an envelope, section array or `production` that does not parse, or a production
+            that points at a `ref` not in the file. Individual I/O items that fail validation are
+            not a 400: they plan as `invalid`. Also a production whose `feeds` name a source not
+            assigned in it, sit on a non-`tams` output or a second `tams` output, and a file in the
+            TAMS layout of an OL-81 development build (a `tams` key or section,
+            `production.tamsCapture`, or `capture` on a source assignment): "This file uses the
+            TAMS layout of an OL-81 development build (tams section, tamsCapture or capture), which
+            this version no longer reads. Export it again from this version."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Database unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/config/import/apply:
+    post:
+      summary: Apply a config file import
+      description: |
+        OL-78c (issue #639). Re-runs the plan on the server and refuses (400) if any item is
+        `invalid`, or if an item would be refused by its own create endpoint (SSRF and address
+        checks). Then, per item: `new` is created, `identical` is reused, a `conflict` follows its
+        resolution (`keepExisting` by default). Every reference in the file (production
+        assignments, a source's gateway, a clip source's or recording output's storage connection,
+        a macro's source and `overlayId`) is rewritten to the id on this instance (`refMap`).
+
+        Secrets are not taken: created items hold none and are listed in `needsSecret`; set them
+        through the item's existing endpoint. A restored gateway is issued a new token nobody has
+        seen: it is listed with `fields: [token]`; mint one with `POST /api/v1/gateways/{id}/rotate-token`.
+        A replaced item keeps a stored secret only when the file says it is set and the secret is
+        still sent to the same place (same storage endpoint and access key, same RTMP destination,
+        same HTML source / intercom manager origin); otherwise it is listed in `needsSecret`.
+
+        An SRT listener port or relay id that is taken on this instance, or (with reserved ports)
+        not one of this instance's, is replaced by one the server chooses, as `srt://:0` /
+        `srt+relay://auto` would be. A `keepBoth` copy always gets its own.
+
+        All or nothing: if a write fails, every item this apply created is deleted and every item it
+        replaced is written back, and an error is returned; nothing is reported as restored.
+      operationId: applyConfigImport
+      tags: [Config files]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigImportApplyRequest'
+      responses:
+        '200':
+          description: What was applied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigImportApplyResult'
+        '400':
+          description: >-
+            Invalid request or file, an `invalid` item, a higher `schemaVersion`, an item its create
+            endpoint would refuse, `keepBoth` for the intercom connection, `production.mode: replace`
+            without `targetId`, or a file the plan refuses (including the OL-81 TAMS layout). Nothing
+            changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: '`production.targetId` names no production. Nothing changed.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: >-
+            `production.mode: replace` on a production that is activating or active, a `replace` of a
+            source or output (including a recording) that an activating or active production uses, a
+            `replace` of a clip source that an activating or active production has playing (in any
+            slot, assigned or not; as `PATCH /sources/{id}` refuses), an SRT port or relay id clash, or
+            an item changed while importing. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: >-
+            A `replace` of an SRT source or output names a listener port this instance has not
+            reserved, or a relay id/relay Strom cannot serve (the same refusal `PATCH /sources/{id}`
+            and `PATCH /outputs/{id}` give). A created item gets a server-chosen port or relay id
+            instead. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: A write failed and the rollback could not restore every item; the error names them.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Database unavailable, or a write failed and was rolled back. Nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   # ── Productions ──────────────────────────────────────────────────────────────
 
   /api/v1/productions:
@@ -2374,9 +4384,16 @@ paths:
         input. Include `returnFeed` to declare the assignment as a guest slot
         (issue #381): a mix-minus return reserved for a guest and built into the
         flow at activation. Guest invites may only target a declared guest slot.
+        Set `commentatorPreview` to build an undelayed WHEP preview of the
+        source (before its time offsets) at activation; it is accepted on SRT,
+        EFP and clip sources only and rejected with 400 on any other source.
         Replaces any assignment on the same `mixerInput`: a request without
-        `returnFeed` or `record` turns those off for the input. To toggle
-        recording alone, use `PUT .../sources/{mixerInput}/record`.
+        `returnFeed`, `record` or `commentatorPreview` turns those off for the
+        input. To toggle recording alone, use `PUT .../sources/{mixerInput}/record`.
+        TAMS capture is chosen in the `tams` output assignment's `feeds`
+        (OL-82); a body that still has the removed OL-81 `capture` field is
+        refused with 400 `capture was removed; choose sources in the tams output
+        assignment's feeds`.
       operationId: assignSource
       tags: [Productions]
       requestBody:
@@ -2406,6 +4423,11 @@ paths:
                     lowLatency:
                       type: boolean
                       default: false
+                commentatorPreview:
+                  type: boolean
+                  description: >-
+                    Build an undelayed commentator preview WHEP output of this
+                    source at activation (SRT, EFP and clip sources only).
                 record:
                   type: string
                   enum: ['off', transcode, passthrough]
@@ -2421,12 +4443,17 @@ paths:
                 $ref: '#/components/schemas/ProductionSourceAssignment'
         '400':
           description: >-
-            Invalid body, or a refused `record` (`record-mode-unsupported`,
-            `record-source-unsupported`).
+            Invalid body, `commentatorPreview` on a source kind that does not
+            support it (`Error`), a body with the removed `capture` field
+            (`Error`, "capture was removed; choose sources in the tams output
+            assignment's feeds"), or a refused `record`
+            (`record-mode-unsupported`, `record-source-unsupported`).
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/InputRecordingError'
+                oneOf:
+                  - $ref: '#/components/schemas/Error'
+                  - $ref: '#/components/schemas/InputRecordingError'
         '404':
           description: Production not found
         '409':
@@ -2520,6 +4547,97 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+
+  /api/v1/productions/{id}/tams-status:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      summary: TAMS capture status
+      description: >-
+        The production's `tams` output (the first assigned, as at activation),
+        its feeds and effective settings, the instance defaults, the expected
+        delay behind live, whether the shared Strom can capture, and the capture
+        status (OL-82, `docs/specs/tams-storage-output.md` §3.4; replaces the
+        GET of `/tams-capture`). `outputId`, `feeds` and `settings` are null
+        when no `tams` output is assigned. Read-only; Studio polls it every 5 s.
+      operationId: getTamsStatus
+      tags: [Productions]
+      responses:
+        '200':
+          description: Status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [outputId, feeds, settings, defaults, expectedDelayMs, capability, status]
+                properties:
+                  outputId:
+                    type: string
+                    nullable: true
+                  feeds:
+                    allOf:
+                      - $ref: '#/components/schemas/OutputFeeds'
+                    nullable: true
+                  settings:
+                    type: object
+                    nullable: true
+                    description: The output's settings with every absent field filled from the instance defaults.
+                    required: [segmentMs, retentionS, container, videoBitrateKbps, connectionId]
+                    properties:
+                      segmentMs:
+                        type: integer
+                      retentionS:
+                        type: integer
+                      container:
+                        type: string
+                        enum: [mpegts, mp4]
+                      videoBitrateKbps:
+                        type: integer
+                      connectionId:
+                        type: string
+                        nullable: true
+                  defaults:
+                    type: object
+                    description: The instance defaults (TAMS_* env vars).
+                    properties:
+                      segmentMs:
+                        type: integer
+                      retentionS:
+                        type: integer
+                      videoBitrateKbps:
+                        type: integer
+                      maxInputs:
+                        type: integer
+                  expectedDelayMs:
+                    type: object
+                    description: >-
+                      For the effective segment length (the default when no
+                      `tams` output is assigned), ADR-015 budget.
+                    properties:
+                      low:
+                        type: integer
+                      high:
+                        type: integer
+                  capability:
+                    type: object
+                    required: [state, reason]
+                    properties:
+                      state:
+                        type: string
+                        enum: [ok, missing, unknown]
+                      reason:
+                        type: string
+                        nullable: true
+                  status:
+                    $ref: '#/components/schemas/TamsCaptureStatus'
+        '404':
+          description: Production not found
+        '503':
+          description: Database unavailable
 
   # Production — Clip cue/play control (epic #206, issue #277)
 
@@ -2771,6 +4889,15 @@ paths:
           type: string
     post:
       summary: Assign output to production
+      description: >-
+        Assigns an existing output. A `tams` output (the only multi-feed type)
+        carries `feeds`, stored with the defaults filled in (`program: true`,
+        `sources: []`); at most one `tams` output per production (OL-82,
+        `docs/specs/tams-storage-output.md` §3.3). A `recording` output takes
+        `feeds.program` only (OL-86; default `true`): with `false` it records
+        no program, only the inputs set to record; stored only when `false`.
+        `feeds` on any other output is refused. Read-modify-write with retry
+        on a CouchDB conflict.
       operationId: assignOutput
       tags: [Productions]
       requestBody:
@@ -2784,13 +4911,52 @@ paths:
                 outputId:
                   type: string
                   minLength: 1
+                feeds:
+                  $ref: '#/components/schemas/OutputFeedsInput'
       responses:
-        '200':
+        '201':
           description: Assignment created
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ProductionOutputAssignment'
+                type: object
+                required: [outputId]
+                properties:
+                  outputId:
+                    type: string
+                  feeds:
+                    description: >-
+                      `tams`: the stored `OutputFeeds`. `recording`: the
+                      effective `{ program }` (OL-86). Absent on other outputs.
+                    oneOf:
+                      - $ref: '#/components/schemas/OutputFeeds'
+                      - $ref: '#/components/schemas/ProgramFeeds'
+                  _rev:
+                    type: string
+        '400':
+          description: >-
+            Validation error; `Output not found`; `feeds is only valid on a tams
+            or recording output`; `feeds.sources is not valid on a recording
+            output: use the source's record setting to record an input`;
+            `feeds.sources: <id> is not assigned to this production`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Production not found
+        '409':
+          description: >-
+            `Output already assigned`; `Only one TAMS output can be assigned to a
+            production`; `reason: tams-cap-reached` when a `tams` assignment's
+            `feeds.sources` holds more sources than TAMS_MAX_INPUTS (OL-89; the
+            assignment is not stored); or a CouchDB conflict after the retry budget.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutputAssignmentError'
+        '503':
+          description: Database unavailable
 
   /api/v1/productions/{id}/outputs/{outputId}:
     parameters:
@@ -2804,6 +4970,75 @@ paths:
         required: true
         schema:
           type: string
+    patch:
+      summary: Change the feeds of a multi-feed output assignment
+      description: >-
+        Sets what a `tams` output receives from the production (OL-82,
+        `docs/specs/tams-storage-output.md` §3.3), or whether a `recording`
+        output records program (OL-86: `feeds.program` only; `true` removes
+        the stored flag). An omitted field keeps the stored value. Read at activation, so `appliesFrom` is
+        `next-activation` while the production is active or activating, else
+        `now`.
+      operationId: patchOutputAssignment
+      tags: [Productions]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [feeds]
+              properties:
+                feeds:
+                  $ref: '#/components/schemas/OutputFeedsInput'
+      responses:
+        '200':
+          description: Feeds stored
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [outputId, feeds, appliesFrom]
+                properties:
+                  outputId:
+                    type: string
+                  feeds:
+                    description: >-
+                      `tams`: the stored `OutputFeeds`. `recording`: the
+                      effective `{ program }` (OL-86).
+                    oneOf:
+                      - $ref: '#/components/schemas/OutputFeeds'
+                      - $ref: '#/components/schemas/ProgramFeeds'
+                  appliesFrom:
+                    type: string
+                    enum: [now, next-activation]
+        '400':
+          description: >-
+            Validation error; `feeds is only valid on a tams or recording output`;
+            `feeds.sources is not valid on a recording output: use the source's
+            record setting to record an input`; `feeds.sources: <id> is not
+            assigned to this production`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: '`Output assignment not found`, or production not found.'
+        '409':
+          description: >-
+            `reason: tams-cap-reached` when the body sets `feeds.sources` on a
+            `tams` assignment, they hold more sources than TAMS_MAX_INPUTS, and
+            they add a source that is not already stored (OL-89; the stored
+            assignment is unchanged). An assignment already stored above the
+            limit can still change `program`, be re-sent unchanged, or have
+            sources removed; activation caps it (`tams-capture-skipped`
+            `capped`). Also a CouchDB conflict after the retry budget.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutputAssignmentError'
+        '503':
+          description: Database unavailable
     delete:
       summary: Remove output from production
       operationId: unassignOutput
@@ -3501,12 +5736,27 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [mixerInput, returnOnly]
+                required: [mixerInput, returnOnly, previews]
                 properties:
                   mixerInput:
                     type: string
                   returnOnly:
                     type: boolean
+                  previews:
+                    type: array
+                    description: >-
+                      Commentator previews of this production (as on join);
+                      watchable once joined. Empty unless the production is active.
+                    items:
+                      type: object
+                      required: [mixerInput, label, url]
+                      properties:
+                        mixerInput:
+                          type: string
+                        label:
+                          type: string
+                        url:
+                          type: string
         '401':
           description: Missing, invalid, or revoked invite token
           content:
@@ -3546,6 +5796,10 @@ paths:
         per-invite HMAC token in `Authorization: Bearer <token>` — NOT the shared
         API key. `whipUrl` reuses the existing WHIP proxy contract; it is absent
         (and `returnOnly` is true) when the slot's source is not WHIP.
+
+        Intercom never fails a join: when the Open Intercom manager is
+        unreachable or errors, join answers `200` without `intercomLine` and the
+        server logs a warning (issue #598).
       operationId: guestJoin
       tags: [Guests]
       security:
@@ -3579,7 +5833,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
-          description: Guest calling disabled or database unavailable
+          description: >-
+            Guest calling disabled or database unavailable. Never returned for
+            an intercom-manager failure (join degrades to `200` without
+            `intercomLine`).
           content:
             application/json:
               schema:
@@ -3752,6 +6009,201 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /api/v1/guests/{inviteId}/talkback/{kind}:
+    parameters:
+      - name: inviteId
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: kind
+        in: path
+        required: true
+        description: '`whip` publishes into the line (talk); `whep` subscribes to it (listen).'
+        schema:
+          type: string
+          enum: [whip, whep]
+    post:
+      summary: Guest opens a talkback WHIP (talk) or WHEP (listen) session (token-authed)
+      description: >-
+        Proxies the offer to intercom-manager's per-line WHIP/WHEP endpoint
+        (guest-talkback spec §3.2, ADR-012, issue #599). The intercom production
+        and line come from the guest's live session, never from the request;
+        the manager-side username is the invite label (sanitized to
+        `[\w .-]`, at most 200 characters; fallback `Guest <slot number>`).
+        open-live holds the manager key (`INTERCOM_WHIP_AUTH_KEY`, or the SAT in
+        `osc` mode). On `201` the session id is bound to the guest; a new POST
+        replaces it and ends the previous manager session. No PATCH: the
+        manager has no trickle ICE.
+      operationId: guestTalkbackOffer
+      tags: [Guests]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: Complete SDP offer (ICE gathered; no trickle), at most 64 KiB, passed through opaque
+        content:
+          application/sdp:
+            schema:
+              type: string
+      responses:
+        '201':
+          description: >-
+            SDP answer. `Location` is the open-live resource for DELETE;
+            `ETag` is the session id. The manager's `Location` and `Link`
+            (ICE servers, possibly TURN credentials) are never forwarded.
+          headers:
+            Location:
+              description: '`/api/v1/guests/{inviteId}/talkback/{kind}/{sessionId}`'
+              schema:
+                type: string
+            ETag:
+              description: The talkback session id (a UUID)
+              schema:
+                type: string
+          content:
+            application/sdp:
+              schema:
+                type: string
+        '400':
+          description: '`Malformed SDP` — empty body, or the manager rejected the offer'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: '`Invalid or expired invite` — missing/invalid/revoked/expired token, or the guest left or was removed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: '`This guest slot does not take WHIP` — WHIP on a return-only slot (WHEP still works)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: >-
+            `Talkback unavailable` — intercom unconfigured, no line provisioned
+            for the guest, production ended, or the manager answered 404
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '406':
+          description: The manager could not negotiate an m= section (its message is passed through)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: SDP offer larger than 64 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          description: '`Unsupported Media Type` — the body is not `application/sdp`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: open-live's own limit (10 offers per minute per route and client IP)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: >-
+            `Intercom manager unreachable` — network error or timeout, a manager
+            5xx, a manager 401 (`INTERCOM_WHIP_AUTH_KEY` mismatch; logged as
+            `talkback: intercom-manager rejected INTERCOM_WHIP_AUTH_KEY`), or a
+            manager `Location`/`ETag` that is not
+            `/api/v1/{kind}/<p>/<l>/<uuid>` on the manager origin (R4)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: >-
+            `Intercom manager busy` (the manager rate-limited open-live; a
+            `Retry-After` header is set, default 5 s), guest calling disabled,
+            or database unavailable
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying (manager rate limit only)
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/guests/{inviteId}/talkback/{kind}/{sessionId}:
+    parameters:
+      - name: inviteId
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: kind
+        in: path
+        required: true
+        description: '`whip` publishes into the line (talk); `whep` subscribes to it (listen).'
+        schema:
+          type: string
+          enum: [whip, whep]
+      - name: sessionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    delete:
+      summary: Guest ends their own talkback session (token-authed)
+      description: >-
+        Ends the manager session bound to this guest. Only the id returned by
+        the guest's own last POST is accepted.
+      operationId: guestTalkbackDelete
+      tags: [Guests]
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Ended (also when the manager says the session is already gone)
+        '400':
+          description: '`sessionId` is not a UUID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing, invalid, revoked or expired invite token, or the guest has left or been removed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: '`Session does not belong to this guest`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: '`Intercom manager unreachable` — network error, manager 5xx or 401'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: '`Intercom manager busy` (with `Retry-After`), guest calling disabled, or database unavailable'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /api/v1/productions/{id}/returns/{mixerInput}:
     parameters:
       - name: id
@@ -3902,6 +6354,187 @@ paths:
         '204':
           description: Session torn down (idempotent)
 
+  /api/v1/productions/{id}/previews/{mixerInput}/whep:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: mixerInput
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      summary: Establish a commentator preview WHEP session (server-scoped signaling proxy)
+      description: >-
+        Proxies a WHEP offer to the source's commentator preview output — the
+        source's own video and audio, before its time offsets and outside the
+        mixer — derived SERVER-SIDE from the production's persisted
+        `previewWhepUrls`. Only for an assignment still marked
+        `commentatorPreview`. Shared API key only; guests use
+        `/api/v1/guests/{inviteId}/previews/{mixerInput}/whep`.
+      operationId: startPreviewWhep
+      tags: [Returns]
+      requestBody:
+        required: true
+        content:
+          application/sdp:
+            schema:
+              type: string
+      responses:
+        '201':
+          description: WHEP answer SDP
+          content:
+            application/sdp:
+              schema:
+                type: string
+        '404':
+          description: Production not found, or no commentator preview on the input (`feed_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Production inactive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Upstream Strom unreachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/productions/{id}/previews/{mixerInput}/whep/{sessionId}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: mixerInput
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: sessionId
+        in: path
+        required: true
+        schema:
+          type: string
+    delete:
+      summary: Tear down a commentator preview WHEP session
+      operationId: stopPreviewWhep
+      tags: [Returns]
+      responses:
+        '204':
+          description: Session torn down (idempotent)
+
+  /api/v1/guests/{inviteId}/previews/{mixerInput}/whep:
+    parameters:
+      - name: inviteId
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: mixerInput
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      summary: Guest commentator preview WHEP (token-authed)
+      description: >-
+        Guest alias of the crew preview route. Authenticates with the per-invite
+        token and needs the invite's live session. The production is the
+        invite's own, so a guest can watch any commentator preview of their
+        production and none of another's. The minted session id is bound to the
+        guest's session for the matching DELETE.
+      operationId: guestStartPreviewWhep
+      tags: [Guests]
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/sdp:
+            schema:
+              type: string
+      responses:
+        '201':
+          description: WHEP answer SDP
+          content:
+            application/sdp:
+              schema:
+                type: string
+        '401':
+          description: Missing, invalid, revoked or expired invite token, or no live guest session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Production not found, or no commentator preview on the input (`feed_unavailable`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Production inactive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Guest calling disabled, or upstream Strom unreachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/guests/{inviteId}/previews/{mixerInput}/whep/{sessionId}:
+    parameters:
+      - name: inviteId
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: mixerInput
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: sessionId
+        in: path
+        required: true
+        schema:
+          type: string
+    delete:
+      summary: Tear down the guest's own commentator preview WHEP session
+      operationId: guestStopPreviewWhep
+      tags: [Guests]
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Session torn down (idempotent)
+        '401':
+          description: Missing, invalid, revoked or expired invite token, or no live guest session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The session id is not bound to this guest's session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /api/v1/productions/{id}/returns/{mixerInput}/fast/whep:
     parameters:
       - name: id
@@ -4013,6 +6646,201 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /api/v1/productions/{id}/guests/{guestId}/talkback/{kind}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: guestId
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: kind
+        in: path
+        required: true
+        description: '`whip` publishes into the line (talk); `whep` subscribes to it (listen).'
+        schema:
+          type: string
+          enum: [whip, whep]
+    post:
+      summary: Crew opens a talkback WHIP (talk) or WHEP (listen) session on a guest's line
+      description: >-
+        Studio's side of talkback (guest-talkback spec §3.3, issue #599). Same
+        contract as the guest route, behind the shared `API_KEY` gate. Crew
+        sessions are not persisted; Studio owns them. WHIP is allowed on a
+        return-only guest's line (it carries the operator's mic).
+      operationId: crewTalkbackOffer
+      tags: [Guests]
+      parameters:
+        - name: name
+          in: query
+          required: false
+          description: Display name on the line, sanitized to `[\w .-]` (at most 200 characters). Default `Producer`
+          schema:
+            type: string
+      requestBody:
+        required: true
+        description: Complete SDP offer (ICE gathered; no trickle), at most 64 KiB, passed through opaque
+        content:
+          application/sdp:
+            schema:
+              type: string
+      responses:
+        '201':
+          description: >-
+            SDP answer. `Location` is the open-live resource for DELETE;
+            `ETag` is the session id. The manager's `Location` and `Link`
+            (ICE servers, possibly TURN credentials) are never forwarded.
+          headers:
+            Location:
+              description: '`/api/v1/productions/{id}/guests/{guestId}/talkback/{kind}/{sessionId}`'
+              schema:
+                type: string
+            ETag:
+              description: The talkback session id (a UUID)
+              schema:
+                type: string
+          content:
+            application/sdp:
+              schema:
+                type: string
+        '400':
+          description: '`Malformed SDP` — empty body, or the manager rejected the offer'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: >-
+            `Talkback unavailable` — intercom unconfigured, no line provisioned
+            for the guest, production ended, or the manager answered 404; or `Guest not found` — no such guest session, another production, or the guest has left
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '406':
+          description: The manager could not negotiate an m= section (its message is passed through)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: SDP offer larger than 64 KiB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          description: '`Unsupported Media Type` — the body is not `application/sdp`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: open-live's own limit (10 offers per minute per route and client IP)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: >-
+            `Intercom manager unreachable` — network error or timeout, a manager
+            5xx, a manager 401 (`INTERCOM_WHIP_AUTH_KEY` mismatch; logged as
+            `talkback: intercom-manager rejected INTERCOM_WHIP_AUTH_KEY`), or a
+            manager `Location`/`ETag` that is not
+            `/api/v1/{kind}/<p>/<l>/<uuid>` on the manager origin (R4)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: >-
+            `Intercom manager busy` (the manager rate-limited open-live; a
+            `Retry-After` header is set, default 5 s), guest calling disabled,
+            or database unavailable
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying (manager rate limit only)
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/productions/{id}/guests/{guestId}/talkback/{kind}/{sessionId}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: guestId
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: kind
+        in: path
+        required: true
+        description: '`whip` publishes into the line (talk); `whep` subscribes to it (listen).'
+        schema:
+          type: string
+          enum: [whip, whep]
+      - name: sessionId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    delete:
+      summary: Crew ends a talkback session on a guest's line
+      description: Works after the guest has left (Studio tears down on `GUEST_STATE` `left`).
+      operationId: crewTalkbackDelete
+      tags: [Guests]
+      responses:
+        '204':
+          description: Ended (also when the manager says the session is already gone, or no line exists)
+        '400':
+          description: '`sessionId` is not a UUID'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Missing or invalid API key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: '`Guest not found`'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: '`Intercom manager unreachable` — network error, manager 5xx or 401'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: '`Intercom manager busy` (with `Retry-After`), guest calling disabled, or database unavailable'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /api/v1/productions/{id}/guests/{guestId}:
     parameters:
       - name: id
@@ -4041,6 +6869,436 @@ paths:
                 $ref: '#/components/schemas/Error'
         '404':
           description: Guest not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/storage-connections:
+    get:
+      summary: List storage connections
+      description: |
+        Bare array, the synthetic `default` entry first when env storage is configured. Each item
+        is the view of its kind; a `tams` item never carries its token.
+      operationId: listStorageConnections
+      tags: [Storage connections]
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          description: Filter by kind (`default` counts as `s3`). Any other value is a 400 (`kind must be s3 or tams`).
+          schema:
+            type: string
+            enum: [s3, tams]
+      responses:
+        '200':
+          description: Connections
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/StorageConnection'
+        '400':
+          description: Invalid `kind`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Database unavailable
+    post:
+      summary: Create a storage connection
+      description: The body is a union on `kind`; absent `kind` = `s3`.
+      operationId: createStorageConnection
+      tags: [Storage connections]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/StorageConnectionS3Input'
+                - $ref: '#/components/schemas/StorageConnectionTamsInput'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorageConnection'
+        '400':
+          description: Validation error, a field of the other kind, an SSRF refusal, or an `encv1:` token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Database unavailable, or (production) no credential-encryption key configured for a secret
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/storage-connections/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Storage connection id, or `default` for the env-derived connection (read-only).
+        schema:
+          type: string
+    get:
+      summary: Read a storage connection
+      operationId: getStorageConnection
+      tags: [Storage connections]
+      responses:
+        '200':
+          description: The view of the connection's kind
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorageConnection'
+        '404':
+          description: Storage connection not found
+    patch:
+      summary: Update a storage connection
+      description: |
+        Fields are validated against the stored kind; `kind` cannot change. Applies from the next
+        activation.
+      operationId: updateStorageConnection
+      tags: [Storage connections]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/StorageConnectionS3Input'
+                - $ref: '#/components/schemas/StorageConnectionTamsInput'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorageConnection'
+        '400':
+          description: Validation error, a `kind` change, or a field of the other kind
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The `default` connection is read-only
+        '404':
+          description: Storage connection not found
+        '409':
+          description: Changed concurrently (`tams`); retry
+        '503':
+          description: Database unavailable, or (production) no credential-encryption key configured for a secret
+    delete:
+      summary: Delete a storage connection
+      operationId: deleteStorageConnection
+      tags: [Storage connections]
+      responses:
+        '204':
+          description: Deleted
+        '403':
+          description: The `default` connection is read-only
+        '404':
+          description: Storage connection not found
+        '409':
+          description: Referenced by a source, output or recording
+        '503':
+          description: Database unavailable
+
+  /api/v1/storage-connections/{id}/test:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      summary: Test a storage connection
+      description: |
+        Dispatches on kind; always HTTP 200 with a structured result.
+        `s3`: optional body `{ bucket?, from? }` (`from: strom` probes from Strom).
+        `tams`: the body must be empty or `{}` (`bucket` or `from` is a 400 `bucket and from do not
+        apply to a tams connection`). Mints the credential (`osc`: a SAT; `static`: decrypts the
+        token), re-checks the gateway host against `TRUSTED_TAMS_HOSTS`, then `GET
+        <gatewayUrl>/service` with a 5 s timeout and redirects not followed. Error texts are fixed;
+        the token, PAT and SAT are never in the result or logs.
+      operationId: testStorageConnection
+      tags: [Storage connections]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                bucket:
+                  type: string
+                  description: '`s3` only.'
+                from:
+                  type: string
+                  enum: [open-live, strom]
+                  description: '`s3` only.'
+      responses:
+        '200':
+          description: Probe result (`s3`, see `docs/specs/storage-connections.md` §2.7) or `TamsConnectionTestResult` (`tams`)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                  - $ref: '#/components/schemas/TamsConnectionTestResult'
+        '400':
+          description: No bucket to test (`s3`), or a body on a `tams` test
+        '404':
+          description: Storage connection not found
+
+  /api/v1/storage-connections/{id}/objects:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      summary: List objects in a storage connection's bucket (`s3` only)
+      operationId: listStorageConnectionObjects
+      tags: [Storage connections]
+      responses:
+        '200':
+          description: One page of objects and folders
+        '400':
+          description: No bucket to list, or `Not available for a tams connection`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Storage connection or bucket not found
+
+  /api/v1/storage-connections/{id}/capacity:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Storage connection id, or `default` for the env-derived connection.
+        schema:
+          type: string
+    get:
+      summary: Storage connection free space and recording-minutes estimate
+      description: |
+        Reads free space through the MinIO admin API (`storageinfo`, plus `get-bucket-quota` for
+        the connection's `defaultBucket`), SigV4-signed with the connection's credentials. Upstream
+        failures are reported in the body with HTTP 200, never as a 5xx. Results are cached per
+        connection for 30 s. See `docs/specs/storage-connections.md` §2.8a.
+      operationId: getStorageConnectionCapacity
+      tags: [Storage connections]
+      responses:
+        '200':
+          description: Capacity result (`available`) or a classified upstream failure (`unavailable`)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [status, totalBytes, freeBytes, scope, referenceBitrateKbps, estimatedMinutes, checkedAt]
+                    properties:
+                      status:
+                        type: string
+                        const: available
+                      totalBytes:
+                        type: number
+                      freeBytes:
+                        type: number
+                      scope:
+                        type: string
+                        enum: [server, bucket-quota]
+                      referenceBitrateKbps:
+                        type: number
+                        description: Bitrate the estimate assumes (the Enc PGM default, 10000).
+                      estimatedMinutes:
+                        type: number
+                        description: floor(freeBytes * 8 / (referenceBitrateKbps * 1000) / 60)
+                      checkedAt:
+                        type: string
+                        format: date-time
+                  - type: object
+                    required: [status, reason, checkedAt]
+                    properties:
+                      status:
+                        type: string
+                        const: unavailable
+                      reason:
+                        type: string
+                        enum: [forbidden, not-supported, unreachable]
+                      checkedAt:
+                        type: string
+                        format: date-time
+        '400':
+          description: '`Not available for a tams connection` (OL-82)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Storage connection not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/intercom-connection:
+    get:
+      summary: Intercom connection status
+      description: |
+        The intercom-manager connection in effect: the stored runtime setting, else the
+        `INTERCOM_MANAGER_*` env vars, else none (`source`). Never returns a secret value — only
+        `tokenSet` / `whipKeySet`. See `docs/specs/intercom-connection.md` §2.1.
+      operationId: getIntercomConnection
+      tags: [Intercom connection]
+      responses:
+        '200':
+          description: Connection status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IntercomConnectionStatus'
+        '503':
+          description: Database unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    put:
+      summary: Set or replace the intercom connection
+      description: |
+        Stores the connection; applies to the next provisioning, proxy call and teardown without a
+        restart and wins over the env vars. On OSC only `url` is needed (mode `osc` is inferred and
+        the instance's `OscAccessToken` is used). A `direct` manager needs `apiKey`; a stored key is
+        kept when omitted only if the manager origin is unchanged. Private addresses need
+        `TRUSTED_INTERCOM_HOSTS`. See `docs/specs/intercom-connection.md` §2.2.
+      operationId: putIntercomConnection
+      tags: [Intercom connection]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url:
+                  type: string
+                  description: Manager URL, with or without `/api/v1`.
+                mode:
+                  type: string
+                  enum: [osc, direct]
+                  description: Advanced override; inferred from the host when omitted.
+                apiKey:
+                  type: string
+                  writeOnly: true
+                  description: Manager API key (`direct` mode only).
+                whipKey:
+                  type: [string, 'null']
+                  writeOnly: true
+                  description: Manager WHIP/WHEP key (`direct` mode only). `null` clears it.
+      responses:
+        '200':
+          description: Stored; the new status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IntercomConnectionStatus'
+        '400':
+          description: Invalid URL, SSRF refusal, wrong inputs for the mode, or missing API key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Concurrent update; retry
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      summary: Clear the intercom connection
+      description: Idempotent. The env vars, if set, apply again; otherwise talkback is off.
+      operationId: deleteIntercomConnection
+      tags: [Intercom connection]
+      responses:
+        '204':
+          description: Cleared
+
+  /api/v1/intercom-connection/test:
+    post:
+      summary: Test an intercom connection
+      description: |
+        Tests unsaved form values (`{ url, apiKey?, whipKey?, mode? }`, never persisted or logged) or,
+        with an empty body, the connection in effect. Creates no state on the manager and does not
+        use `GET /productionlist`. The WHIP key is reported as `not-verifiable`. See
+        `docs/specs/intercom-connection.md` §2.4.
+      operationId: testIntercomConnection
+      tags: [Intercom connection]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                url:
+                  type: string
+                mode:
+                  type: string
+                  enum: [osc, direct]
+                apiKey:
+                  type: string
+                  writeOnly: true
+                whipKey:
+                  type: string
+                  writeOnly: true
+      responses:
+        '200':
+          description: Structured test result
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, status, message, source]
+                properties:
+                  ok:
+                    type: boolean
+                  status:
+                    type: string
+                    enum: [ok, unreachable, auth-failed, sat-exchange-failed, missing-credential, unexpected-response, not-configured]
+                  message:
+                    type: string
+                  httpStatus:
+                    type: integer
+                  mode:
+                    type: string
+                    enum: [osc, direct]
+                  patSource:
+                    type: [string, 'null']
+                    enum: [OscAccessToken, INTERCOM_MANAGER_TOKEN, null]
+                  url:
+                    type: string
+                  whipKey:
+                    type: string
+                    enum: [not-verifiable, not-set, not-used]
+                  source:
+                    type: string
+                    enum: [unsaved, stored, env, none]
+        '400':
+          description: Invalid unsaved values (including SSRF refusal)
           content:
             application/json:
               schema:

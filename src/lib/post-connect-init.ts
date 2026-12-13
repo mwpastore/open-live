@@ -25,6 +25,7 @@
 
 import type { FastifyBaseLogger } from 'fastify';
 import { connectDb, isDbConnected } from '../db/index.js';
+import { isFatalStartupError } from './fatal-startup-error.js';
 import { cleanLegacyFixtures } from '../db/seed.js';
 import { ensureGuestSigningKey } from './guest-signing-key.js';
 import { ensureCredentialEncryptionKey } from './credential-encryption-key.js';
@@ -33,6 +34,9 @@ import { migrateAudioChannelOrder } from '../services/migrate-audio-channel-orde
 import { migrateRecordingKind } from '../services/migrate-recording-kind.js';
 import { reconcileProductionStatuses } from '../services/reconcile.js';
 import { resumeLiveRecordingUploads } from '../services/live-recording-upload.js';
+import { cleanupOl81TamsDocs } from '../services/cleanup-ol81-tams.js';
+import { resumeTamsCaptureTracking } from '../services/tams-capture-state.js';
+import { startTamsCredentialSweep } from '../services/tams-credential-sweep.js';
 
 let inFlight: Promise<void> | null = null;
 /** True once the once-only steps (fixtures, migrations, reconcile, resume) have run. */
@@ -112,9 +116,19 @@ async function runOnceSteps(log: FastifyBaseLogger): Promise<void> {
     log.error('[migrate:recording-kind] Migration errored — will retry next start (reason: %s)', reason(err));
   }
   await reconcileProductionStatuses(log);
+  // Drop the OL-81 TAMS documents and fields (OL-82 #662, spec
+  // tams-storage-output.md §4.2): every start, idempotent, never throws. Before
+  // the TAMS resume so it reads only OL-82 shapes. Delete once the first release
+  // containing OL-82 has run once on openlivedev.
+  await cleanupOl81TamsDocs(log);
   // Productions still live after a restart: upload the recording parts that
   // closed while open-live was down, and keep uploading (issue #556).
   await resumeLiveRecordingUploads(log);
+  // TAMS capture (OL-81 #648, spec tams-capture.md §4.6, §6): listen again
+  // for the TAMS events of productions still live, and start the Strom PAT key
+  // sweep (only with an OSC access token; it re-pushes keys a Strom restart lost).
+  await resumeTamsCaptureTracking(log);
+  startTamsCredentialSweep(log);
 }
 
 /**
@@ -126,7 +140,7 @@ export function connectDbAndInit(log: FastifyBaseLogger): Promise<void> {
   if (inFlight) return inFlight;
   inFlight = (async () => {
     if (!isDbConnected()) {
-      await connectDb();
+      await connectDb(log);
       log.info('[db] Connected to CouchDB');
     }
     await bootstrapKeys(log);
@@ -145,8 +159,12 @@ export function connectDbAndInit(log: FastifyBaseLogger): Promise<void> {
  * (5 s doubling, capped at 5 min) until it succeeds. Used when the startup
  * connect fails, so the instance recovers without a restart or a manual
  * `/api/v1/reconnect`. Timers are unref'd so they never hold the process open.
+ *
+ * A `FatalStartupError` (a bad setting, e.g. an invalid `COUCHDB_NAME` with no
+ * `open-live` data to fall back to, OL-49) is not retried: the loop stops,
+ * logs it and calls `onFatal` (`main.ts` exits the process).
  */
-export function startDbConnectRetry(log: FastifyBaseLogger): void {
+export function startDbConnectRetry(log: FastifyBaseLogger, onFatal?: (err: Error) => void): void {
   if (retryTimer) return;
   retryStopped = false;
   let delay = RETRY_INITIAL_MS;
@@ -159,6 +177,12 @@ export function startDbConnectRetry(log: FastifyBaseLogger): void {
           log.info('[db] Background reconnect succeeded — post-connect init complete');
         },
         (err: any) => {
+          if (isFatalStartupError(err)) {
+            retryStopped = true;
+            log.fatal('[db] %s Not retrying.', err.message);
+            onFatal?.(err);
+            return;
+          }
           delay = Math.min(delay * 2, RETRY_MAX_MS);
           log.warn('[db] Background reconnect failed — retrying in %ds (reason: %s)', Math.round(delay / 1000), reason(err));
           schedule();

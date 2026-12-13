@@ -57,7 +57,8 @@ vi.mock('../lib/flow-generator.js', () => ({
 vi.mock('../lib/strom.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/strom.js')>();
   class MockStromClient {
-    system = { version: vi.fn(), iceServers: vi.fn() };
+    // An older Strom: no SRT relay endpoint.
+    system = { version: vi.fn(), iceServers: vi.fn(), capabilities: vi.fn().mockRejectedValue(new actual.StromClientError(404, 'Not Found')) };
     flows = {
       get: vi.fn(),
       start: vi.fn().mockResolvedValue({}),
@@ -144,6 +145,8 @@ describe('GET /api/v1/server-info', () => {
       stromHost: 'localhost',
       srtPorts: RESERVATION.ports,
       srtPortState: 'reserved',
+      srt: { state: 'unsupported', modes: { listener: true, caller: true, rendezvous: true }, relays: [], inboundReachable: null, ports: null },
+      recording: { maxInputs: 8 },
     });
   });
 
@@ -151,7 +154,23 @@ describe('GET /api/v1/server-info', () => {
     _resetPortReservationState({ status });
     const res = await app.inject({ method: 'GET', url: '/api/v1/server-info' });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ stromHost: 'localhost', srtPorts: null, srtPortState: status });
+    expect(res.json()).toEqual({ stromHost: 'localhost', srtPorts: null, srtPortState: status, srt: { state: 'unsupported', modes: { listener: true, caller: true, rendezvous: true }, relays: [], inboundReachable: null, ports: null }, recording: { maxInputs: 8 } });
+  });
+});
+
+describe('GET /api/v1/server-info — recording.maxInputs (OL-89)', () => {
+  it('reports RECORDING_MAX_INPUTS, including 0 (input recording off)', async () => {
+    const { config } = await import('../config.js');
+    const cfg = config as { recordingMaxInputs: number };
+    const saved = cfg.recordingMaxInputs;
+    try {
+      cfg.recordingMaxInputs = 0;
+      const res = await app.inject({ method: 'GET', url: '/api/v1/server-info' });
+      expect(res.statusCode).toBe(200);
+      expect(res.json().recording).toEqual({ maxInputs: 0 });
+    } finally {
+      cfg.recordingMaxInputs = saved;
+    }
   });
 });
 

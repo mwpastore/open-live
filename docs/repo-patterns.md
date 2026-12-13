@@ -27,6 +27,16 @@ secrets and fails closed in production. Such deployments must also set `STORAGE_
 (unlike HTML-auth, whose bespoke `loadHtmlAuthKey()` reads `SRT_PASSPHRASE_KEY` as a second env
 fallback; the generic `KeySource` abstraction reads only its one `envVar`).
 
+Since OL-82 (#659) the same key source also encrypts the static token of a `kind: 'tams'` storage
+connection:
+`encryptTamsToken`/`decryptTamsToken` call `encryptStorageSecret`/`decryptStorageSecret`. So the
+gotcha covers TAMS tokens too — an `SRT_PASSPHRASE_KEY`-only deployment must set
+`STORAGE_CONNECTION_KEY` to store one. `TAMS_CONNECTION_KEY` is no longer read (a startup warning
+names it, never its value). Never accept a client value starting with `encv1:` as a secret:
+`encryptPassphrase` stores it unchanged ("already encrypted") and a later decrypt with the shared
+key would turn a ciphertext from another field of the same key family into plaintext sent to a
+caller-chosen host. `tamsTokenSchema` and `encryptTamsToken` both refuse it.
+
 ## `toApi()` spreads the whole doc — new secret-bearing fields leak by default
 
 `src/routes/outputs.ts` `toApi()` builds its response with `const { _id, _rev, type, status, ...rest } = doc; { id: _id, ...rest }`. The `...rest` spread echoes **every** other field of the
@@ -177,9 +187,14 @@ An `outputType: 'rtmp'` destination keeps its ingest URL + key in the structured
 never in `url`. Keep `'rtmp'` out of `SRT_OUTPUT_TYPES` so the derived `connect` field
 (`outputs.ts`) is never computed from a key-bearing URL, and skip the SRT listener port-lease
 branch for it (RTMP is an outbound connect, not a listener). The stream key is decrypted and
-composed into `rtmp_url` **only** in the flow generator at activation time, never persisted
-composed, and only ever logged through `safeFlowProjection()` (which strips all block
-properties).
+composed into the `builtin.rtmp_output` block's `location` property **only** in the flow
+generator at activation time, never persisted composed, and only ever logged through
+`safeFlowProjection()` (which strips all block properties). Strom's `builtin.rtmp_output`
+(Eyevinn/strom `backend/src/blocks/builtin/rtmp.rs`, Strom#827) takes its URL as `location` and
+has exactly two input pads, `video_in` (H.264) and `audio_in` (raw or AAC) — **not**
+`audio_in_0` like `builtin.mpegtssrt_output`. An unknown property is silently ignored (the block
+falls back to its loopback default URL), while a wrong pad name fails flow start with
+`External pad '…' not found` (issue #612).
 
 ## A rejected Strom `/transition` must roll back the whole switch, not just the PiP announce
 
@@ -593,3 +608,331 @@ poll registered last. Fakes that tick a poll must keep intervals by id and pick 
 want by function name (`fn.name === 'pollReturnMode'`), as `guest-page-return-mode.test.ts`
 and `guest-page-on-air.test.ts` do. The on-air answer (`GET …/session/status`) is the guest's own
 `{ onAir }` boolean only — never widen it with other tally fields; the guest is untrusted.
+
+## Writing a CouchDB doc twice in one request: carry the `_rev` from the first write
+
+`nano`'s `insert` of an existing doc needs that doc's current `_rev`; a missing or stale one is a
+`409 conflict`. Guest join wrote the session, then wrote it again to add `intercomLineId`,
+without taking the `rev` the first `insert` returned. Every join with a talkback line would have
+hit the 409 on real CouchDB, but test mocks that accept any write hid it (found in #598). When a
+handler writes the same doc twice, set `_rev` from the first `insert`'s result. A mock DB that a
+test relies on for a multi-write flow should enforce revisions, as
+`guests-intercom.test.ts`'s sessions mock does.
+
+## intercom-manager line routes answer with the whole production's line list
+
+`GET` and `POST /production/:p/line` on Eyevinn/intercom-manager both return `LineResponse[]`
+(every line of the production), never the created line alone, and a duplicate line name on
+`POST` is a `400 { message }`. `INTERCOM_MANAGER_URL` must include `/api/v1`. Pick lines out of
+the array by `name`, and test with these real shapes, not an invented `{ id, name, joinUrl }`
+object (#598, `docs/specs/guest-talkback.md` §3.1).
+
+## Proxying intercom-manager WHIP/WHEP: own fetch, own SDP parser, log-capture seam
+
+The talkback proxy (#599) cannot reuse `intercom-manager.ts`'s `request()`: it forces JSON and
+parses the body, but SDP must pass through untouched and the raw `Location`/`ETag`/`Retry-After`
+headers are needed. Use `postTalkbackOffer` / `deleteTalkbackSession` there, and
+`talkbackAuthorization()` for the Bearer (SAT in `osc` mode via `managerBearer()`, else
+`INTERCOM_WHIP_AUTH_KEY`, else none). Never forward the manager's `Link` header (TURN creds).
+Fastify content-type parsers are scoped to the plugin that registers them, so `guests.ts` has its
+own `application/sdp` parser (with the 64 KiB `bodyLimit`) next to the ones in `whip.ts` and
+`returns.ts`. To assert something never reaches the logs, build the server with
+`buildServer({ logStream })` and inspect the captured lines (`guests-talkback.test.ts`).
+
+## There are two in-repo SigV4 signers — verify changes against the AWS vector
+
+`src/lib/recording-uploader.ts` `signedS3Request()` (PUT/POST/DELETE with a body hash, object
+keys) and `src/lib/storage-connection.ts` `signS3GetRequest()` (empty-body GET for any path +
+query: ListObjectsV2, and the MinIO admin API `storageinfo` / `get-bucket-quota` for #613) are
+separate implementations of the same algorithm. A change to canonicalisation in one does not
+reach the other. `src/__tests__/storage-capacity.test.ts` pins `signS3GetRequest()` to the
+AWS-documented "GET Bucket Lifecycle" vector and to admin-path vectors captured from
+`curl --aws-sigv4`; run it after touching either signer. Also note madmin's `Backend.Type` is
+serialised as an int (`1` FS, `2` erasure), not a string.
+
+## intercom-manager GET routes are not API-key guarded — probe auth with a guarded no-op
+
+In `Eyevinn/intercom-manager` the static `API_KEY` check is a per-route `preHandler:
+requireApiKey` on the mutating routes only; `GET /production/:id`, `GET /production/:id/line`
+etc. answer without it. So a GET cannot tell a wrong key from a right one, and
+`GET /productionlist` 500s on 4.1.0 (#598). The connection test (`testIntercomConnection`,
+#617) uses `PATCH /production/<30 nines>` with a schema-valid body: Fastify validates params/body
+before `preHandler`, so the body must be valid for the guard to run (`401` on a wrong key), and
+the handler then answers `404 { message }` without changing anything. Also: the intercom
+connection is resolved per call (`resolveIntercomConnection()`), so any new intercom call site
+must take/resolve a connection — never read `config.intercom*` directly — and must use
+`redirect: 'manual'`.
+
+## A bad-setting error inside `connectDb()` must be a `FatalStartupError`
+
+`connectDb()` runs under the background retry loop in `src/lib/post-connect-init.ts`, so an error
+thrown there for a bad setting (rather than an unreachable server) would be retried forever with
+backoff instead of stopping startup. Validate in `config.ts` where you can; where the verdict needs
+the server, throw `FatalStartupError` (`src/lib/fatal-startup-error.ts`): `startDbConnectRetry()`
+does not retry it and `main.ts` exits. `COUCHDB_NAME` (OL-49, #619) is the case: it is read by
+`buildCouchdbName()` but judged in `resolveDbName()` (`src/db/index.ts`), because an existing OSC
+instance whose `DatabaseUrl` tail is not a valid name (e.g. `/OpenLive`) ran on `open-live` and
+must keep doing so — an invalid name with a data-bearing `open-live` uses `open-live` and logs an
+error; otherwise it is fatal. For a valid name: while the configured database is missing or lacks
+the `open-live-database` marker doc and `open-live` holds data (anything but design docs and the
+per-instance bookkeeping docs listed in `BOOKKEEPING_DOC_IDS` / `migration:*`), it keeps using
+`open-live` (error-level log) and neither creates nor writes the configured one. Only the marker
+claims a database — "has documents" is not enough, since the tail may name another app's DB. When it
+settles on the configured database it writes the marker, so it is never pulled back to `open-live`
+later. A new bookkeeping doc written on every start must be added to `BOOKKEEPING_DOC_IDS`, or a
+merely-started `open-live` counts as holding data. `vitest.config.ts` sets
+`COUCHDB_NAME=open-live-test`, so tests see that as `config.couchdbName`.
+
+## There are two stop paths — the idle watchdog must share the explicit deactivate's teardown
+
+A production is stopped either by the explicit `deactivate()` in `src/routes/productions.ts` or
+by `deactivateProduction()` in `src/services/idle-watchdog.ts`. They drifted apart once already
+(issue #625: the idle stop skipped `clearClipStateForProduction()`, the Open Intercom sweep and
+teardown, and cleared fewer doc fields). Both now call the same exported helpers —
+`teardownIntercomForProduction()` (never throws) and `writeDeactivatedDoc(..., trigger)` (the
+`deactivatedDoc()` field set plus the revision-conflict guard). When you add a new piece of
+per-run teardown or a new live-session `ProductionDoc` field, put it in a shared helper or in
+`deactivatedDoc()` so both paths get it, and cover the idle path in
+`src/__tests__/idle-deactivate-intercom-clip.test.ts`.
+
+## Strom's `pad-caps` is keyed by GStreamer element name, and `decodebin` numbers pads by type, then by stream-id/PID
+
+`GET /api/flows/{id}/pad-caps` (used by audio-stream discovery, issue #631) returns
+`{ "<element name>": [{ "pad", "direction", "caps" }] }` for every element in the pipeline,
+recursing into bins; an unnegotiated pad reports the literal caps string `"NOT NEGOTIATED"`, and
+a flow that is not running is a 404, not an empty map. Block elements are named
+`<blockId>:<role>`, so an SRT input's decoder is `b-input-<padIndex>-<suffix>:decodebin`. Its
+`src_N` pads are numbered in exposure order (decodebin puts video before audio), so filter by
+`audio/` caps and re-number from 0 — `src_1` is usually the *first* audio stream. Among audio,
+N is ascending PID order, the same order `map_audio_by_pid` ranks by: decodebin2 sorts its end
+pads before naming them (`gstdecodebin2.c` `sort_end_pads` — by media class, then `strcmp` of
+the stream-id), and tsdemux stream-ids end in the PID as `%08x` behind a shared prefix (Strom
+v0.8.3 `backend/src/blocks/builtin/mpegtssrt_input/audio_by_pid.rs:411` relies on this). So
+discovered index k is what `audioStreamIndex = k` selects, whatever order the PMT lists the
+streams in. Decoded caps carry `channels` but no codec or language.
+
+## `updateProductionDoc` spreads its patch as-is — derive array edits inside `mutateProductionDoc`
+
+`updateProductionDoc(id, patch)` re-reads `_rev` on a 409, but it spreads the SAME `patch` over the
+fresh doc. A patch computed from an earlier read (a filtered `sources`, an appended
+`deletionWarnings`) therefore overwrites a concurrent writer's change on retry: two overlapping
+`DELETE /api/v1/sources/:id` calls left the first-deleted id in the production (#633). Use
+`mutateProductionDoc(id, (fresh) => next | null)` for any read-modify-write of an array field — the
+mutator runs on the freshly read doc on every attempt. Separately, source/graphic/output deletes
+clean every production in `IDLE_PRODUCTION_STATUSES` (`inactive` **and** `ended`); `ended` is a
+deactivated production and was missed before. At activation, an assignment whose source doc is
+gone is dropped from the whole build (`liveAssignments` in `activateStromFlow`) with a
+`source-missing` warning — it gets no `mixerInputMap` entry but stays in `production.sources`, so
+Studio can still address it. An input with no map entry (this orphan, or an input assigned after
+activation) is never sent to Strom: when a map exists, `mixerInputToStromPad` and
+`storedPadToStromPad` return `null` instead of the stored index (which would be another input's
+compact pad — `video_in_5` → pad 5 = the guest in `video_in_15`). CUT, TRANSITION and every TAKE
+to it, including the reverse-PiP TAKE (PiP on PGM, the unmapped input on PVW), are refused with no
+`/transition` call: the tally is rolled back and the command NACKed. All take paths share the
+`hasNoLivePad` check in `src/ws/controller.ts`, so a new take path must use it too. SET_PVW to it is
+still accepted and ACKed (tally PVW names it) but sends no preview select to Strom. SET_EFFECT sends
+nothing and returns an `FX:` error, and PiP backgrounds/zone sources drop it. Only a production with no `mixerInputMap` at all still uses the stored index.
+
+## CouchDB `find()` returns at most 25 documents unless you pass `limit`
+
+Mango `_find` has a default `limit` of 25. A list query written as
+`db.find({ selector: { type: 'source' } })` silently stops at 25 documents — no error, no
+paging hint. Several existing list routes (`GET /api/v1/sources`, `/outputs`, `/graphics`,
+`/gateways`, `/productions`) are written that way. Anything that must see every document passes
+an explicit `limit`: the config export (`src/routes/config-export.ts`, OL-78a) uses 10 000 per
+document type, `storage-connections.ts` uses 500/1000.
+
+## Config files: project, never spread, and strip the passphrase from the stored form
+
+The config export (`src/lib/config-file.ts`, OL-78a #637) builds every item as an explicit
+whitelist projection of the stored doc, so new runtime or secret fields on a doc never reach a
+file by default (the opposite of the `toApi()` spread hazard above). The SRT `passphrase=`
+parameter is removed from the *stored* address/URL without decrypting it, so the export works
+with no credential key and writes neither ciphertext nor plaintext. When adding a field to
+`SourceDoc`/`OutputDoc`/… that belongs in a saved setup, add it to the item schema and
+projection there and to `docs/openapi.yaml` (`Config*Item`).
+
+## Config import plan: compare file shape to file shape
+
+The import plan (`src/lib/config-import-plan.ts`, OL-78b #638) never compares a file item to a
+stored document directly. It projects every stored document with the export's own `to*Item()`
+functions and diffs the two items, so a file exported from an instance plans as all `identical`
+with no per-field mapping to maintain, and `differingFields` uses file field names. Two traps:
+references (`gatewayRef`, `storageRef`, `clip.storageRef`) hold ids from the exporting instance
+and must be resolved (file storage ref → matched existing connection) before comparing; and zod
+silently strips unknown keys, so the plan's "unknown field" warnings come from walking the raw
+body alongside the schema (`unknownFields()`), not from the parse result. The secret markers
+(`secretSet`, `passphraseSet`, `whipKeySet`) are not settings: apply never takes a secret, so an
+item it created has them false, and diffing them would make a re-restored instance plan as
+`conflict` forever. They are skipped in the diff and a missing one goes to `needsSecret`. The file
+item is also normalised first (`passphrase=` stripped from SRT addresses/URLs), because the stored
+side's projection is already stripped.
+
+## Config import apply: decide every write first, then write with undo
+
+Apply (`src/lib/config-import-apply.ts`, OL-78c #639) is all or nothing without CouchDB
+transactions. `buildConfigImport()` is pure: it re-runs the plan (`analyseConfigImport()`, the same
+analysis `/import/plan` returns), picks every new id up front so `refMap` is complete before
+anything is written, validates each item with the same checks its create route uses (an import must
+not store what the API refuses — SSRF, SRT/HTML/clip address checks), and returns a list of writes.
+Only then does `executeConfigImport()` write, in order, keeping each write's `_rev`; on the first
+failure it destroys what it created and writes the earlier version back over what it replaced,
+newest first. Anything that can be refused (400/404/409, including `mode: "replace"` on an active
+production) must be refused in the build step, never mid-write. Three traps: a replaced item keeps
+a stored secret only when it is still sent to the same place (storage endpoint + access key, RTMP
+destination, HTML/intercom origin) — the same rule as `PUT /intercom-connection`'s `keepSecret`; a
+gateway's source identity (gateway name + input) lives in the gateway's heartbeat `inputs`, so a
+restored gateway is written with its inputs, or a second apply plans its sources as `conflict`; and
+SRT listener ports / relay ids go through `writeWithSrtAddress` like the routes, falling back to a
+server-chosen one when the file's is taken or outside this instance's reserved ports.
+`writeWithSrtAddress` stores the document and then reads the bindings again (and may undo and
+retry), so it can throw *after* the insert: `perform()` tracks the write that is in the database
+(`inFlight`) and the caller rolls it back with the earlier ones. A `replace` of a source or output an
+active/activating production uses is refused (409) in the build step, like the PATCH guards. Tests:
+the route test's in-memory CouchDB enforces `_rev`, can fail the Nth `insert`, and can fail a `find`
+(`beforeFind`); keep it that way.
+
+## TAMS gateway tokens: storage-connection key, and a stored token never follows a new origin
+
+A TAMS gateway is a `kind: 'tams'` storage connection since OL-82 (the OL-81 `/api/v1/tams-connections`
+documents are gone, #662). `src/lib/tams-connection.ts` encrypts a `static` token with the storage-connection key source
+(`STORAGE_CONNECTION_KEY`, else the shared stored credential key; see the storage-connection entry
+above for the `SRT_PASSPHRASE_KEY`-only gotcha). OL-81 (#645) used its own `TAMS_CONNECTION_KEY`;
+OL-82 (#659) removed it. OL-81 tokens are dropped, not re-encrypted: one stored under a
+`TAMS_CONNECTION_KEY` that differs from the storage key no longer decrypts, and both the `/test`
+probe and activation (`resolveTamsConnection`) fail closed with "set it again" — never an empty or
+garbled bearer. These rules apply to `kind: 'tams'` storage connections (`src/routes/storage-connections.ts`),
+whose view and stored document are built field by field. `PATCH` keeps the stored ciphertext only while the gateway **origin** is unchanged (same rule as
+the intercom connection's `keepSecret`): moving `gatewayUrl` to another host without a new
+`token` drops it (`tokenSet: false`), so `/test` can never send an old token to a new host. The
+`DELETE` reference check counts the `tams` outputs whose `connectionId` is the connection
+(`countReferences`, explicit `limit`).
+
+## TAMS capture state: derived on read, and `parseIntRangeEnv` is fatal
+
+`tamsCaptureState` on the production view is derived on read (`tamsCaptureStatus` in
+`src/lib/tams-capture.ts`) from the `tams` assignment's `feeds` and `tamsCaptureRun` — do not store
+it. `toProductionView` strips `tamsCredentialKeys` and every `tamsCaptureRun.flows[].blockId`; a new
+internal TAMS field must be stripped there too. `parseIntRangeEnv` (`src/config.ts`) throws
+`FatalStartupError` for an out-of-range value (spec §9.1), so every setting parsed with it fails
+startup without a retry loop. Config files no longer carry `tamsCapture`/`capture` (OL-82 ticket 5;
+see "Config files carry TAMS").
+
+## OL-81 TAMS shapes are gone: refused at the API, dropped at startup, guarded by a grep test
+
+OL-82 ticket 4 (#662, `docs/specs/tams-storage-output.md` §3.5, §4.2) removed the OL-81 model:
+`TamsConnectionDoc` / `type: 'tams-connection'`, `getTamsConnectionsDb()`, `ProductionDoc.tamsCapture`,
+`ProductionSourceAssignment.capture`, and the routes `/api/v1/tams-connections*`,
+`/productions/:id/tams-capture` and `/productions/:id/sources/:mixerInput/capture` (now `404`).
+`POST /productions/:id/sources` checks the **raw** body for `capture` and answers `400` (zod would
+strip it silently and a stale Studio would believe capture is on). Nothing is migrated:
+`cleanupOl81TamsDocs` (`src/services/cleanup-ol81-tams.ts`, in `connectDbAndInit()`'s once-steps
+after reconcile, before the TAMS resume) deletes `tams-connection` docs and strips `tamsCapture` /
+`capture` through `mutateProductionDoc` (no write when clean) on every start, one `[cleanup:ol81]`
+log line per document, `limit: 1000`, never throwing. It keeps `tamsCaptureRun` and
+`tamsCredentialKeys`. It is the only module allowed to name those shapes — reading them anywhere
+else fails `__tests__/ol81-removed-grep.test.ts` (comments are ignored; add a module to its
+`ALLOWED` set only for a guard that *refuses* old data, e.g. the config-file old-layout check).
+Delete the module, its call and the `ALLOWED` entry once the first release containing OL-82 has
+run once on openlivedev.
+
+## TAMS PAT push: secrets are scrubbed by value, and every dying flow takes its PAT key with it
+
+The flow generator (OL-81 ticket 3, #647) pushes the instance OSC PAT to Strom per flow
+(`StromClient.osc.setPat`, `src/lib/tams-credentials.ts`). Key-based log redaction cannot catch a
+secret that an upstream service echoes inside an error *string*, so `StromClientError` and the
+OSC token-exchange error run their text through `scrubSecrets()` (`src/lib/secret-scrub.ts`,
+instance secrets registered by `config.ts` as a getter); pass a per-call secret (a decrypted static
+TAMS token) as `extra`. Log `{ productionId, stromFlowId, attempt, status }` and a scrubbed message,
+never a raw error object (its `cause` is uncontrolled) or a request body. The PAT key is written to
+`tamsCredentialKeys` *before* the PUT; any path that deletes a flow before it goes live must call
+`discardTamsKey` (DELETE on Strom, else `retireAt = now`) — `runActivationFlow` tracks the key in
+`tamsCredentialKey` for its abort and failure paths. The §4.6 fallback flow is built from the same
+topology minus the TAMS parts (`createFlow(false)`) and never gets a PAT. Retry/backoff in tests:
+`__setTamsRetrySleepForTests`.
+
+## TAMS capture status: events in memory, and every stop path retires the PAT key
+
+Capture status (OL-81 ticket 4, #648) comes from Strom's `TamsSegmentRegistered` / `TamsError`
+on the shared recorder-event socket (`strom-recorder-events.ts`, `onTamsEvent`), folded per
+`(stromFlowId, blockId)` by `services/tams-capture-state.ts` and read through
+`tamsCaptureStatus(doc, tamsRuntimeLookup)` — pass the lookup, or every flow reads
+`starting`/`stalled`. The TAMS replay buffer keeps only the newest segment and error per block (one
+event per segment would otherwise push `RecorderFileChanged` out of the shared 1000-event buffer).
+What Strom sends when the gateway's storage refuses writes (Strom `tams/uploader.rs` @ `1654bec`):
+one `TamsError` when the uploader starts failing, then segments park quietly with no further event,
+so the newest event stays the error (`error`), and without it the flow reads `stalled` after
+`max(3 × segmentMs, 5000)` ms — either way `degraded`, never `capturing`. Tracking starts after
+`tamsCaptureRun` is persisted (with the buffered events replayed; activation holds the socket when a
+`tams` output is assigned) and is resumed by `connectDbAndInit()`. Every stop path must
+`stopTamsCaptureTracking()`; `deactivatedDoc()` (both stop paths) and reconcile's flow-lost reset
+clear `tamsCaptureRun` and retire active keys (`retireActiveTamsKeys`, not deleted, so parked
+segments drain); production delete deletes every key on Strom first (`deleteAllTamsKeys`). The
+sweep (`services/tams-credential-sweep.ts`, only with `config.oscPat`) re-pushes every unexpired
+key every round whether Strom lists it or not, and deletes expired ones.
+
+## `tams` outputs: view built field by field
+
+An `outputType: 'tams'` output (OL-82 ticket 2, #660) does not go through the spreading `toApi()`
+path in `src/routes/outputs.ts`: `toTamsApi()` builds the view field by field (`tams`,
+`tamsEffective`, `expectedDelayMs`, no `status`/`url`/`rtmp`), and create/patch store `tams`
+through `tamsSettingsOf`/`mergeTamsSettings`, so a stray stored field never reaches a response.
+PATCH builds the stored doc explicitly too (no `{ ...doc, ...patch }`). Its `connectionId` must be
+a `kind: 'tams'` storage connection (`tamsTargetError`; `default` is the env S3 store and is
+refused). The storage-connection delete count (`countReferences`) selects outputs by
+`connectionId` only and filters `recording`/`tams` in memory, so `find()` needs no `$in`.
+The flow generator skips a `tams` assignment explicitly; ticket 3 builds its TAMS blocks from the
+output and the assignment's `feeds`.
+
+## `feeds` on output assignments: source ids, pruned in the same write, one `tams` per production
+
+Since OL-82 ticket 3 (#661) activation reads replay capture from the production's `tams` output
+(settings, `connectionId` → a `kind: 'tams'` storage connection) and that assignment's `feeds`
+(`{ program, sources }`); the OL-81 `tamsCapture`/`capture` fields were removed in ticket 4 (#662).
+`feeds` exists only on `MULTI_FEED_OUTPUT_TYPES` (`tams`), so code that has no `OutputDoc` at hand
+(the production view's `tamsCaptureState`) may treat "the assignment with `feeds`" as the `tams`
+one; anything that can read the output (activation, `tams-status`, the assign route) checks
+`outputType` and treats a `tams` assignment stored without `feeds` as the defaults (program on,
+no sources). `feeds.sources` holds **source ids**, not pads: every write that changes which
+sources are on a production's pads (`POST`/`DELETE …/sources`, `DELETE /sources/:id`) must run
+its new `sources` through `withSourcesPruned()` (`src/lib/output-feeds.ts`) in the **same** doc
+write, or a removed source stays ticked. The assign/PATCH routes write through
+`mutateProductionDoc` (which now returns `{ doc, rev }`) and throw `AssignmentRefusal` from the
+mutate callback for checks that must hold on the fresh doc. The activation guard "output already
+active in another production" skips `tams` like `whep`. The OL-81 parity snapshot
+(`__tests__/tams-ol81-parity.test.ts`) compares against a flow JSON recorded from the OL-81 code
+(`__tests__/fixtures/tams-ol81-parity.json`); never regenerate that fixture from the new code. The one amendment so far (ADR-015 A17, 2026-12-11) removed the `b-tams-vfmt-*` blocks and their links by hand; the test header says so.
+
+## Config files carry TAMS in `storage` and `outputs`, and refuse the OL-81 layout
+
+Since OL-82 ticket 5 (#663, spec `tams-storage-output.md` §6) there is no `tams` section: a TAMS
+gateway is a `kind: 'tams'` item in `storage` (`StorageItemSchema` is a `z.preprocess` that defaults
+an absent `kind` to `s3`, wrapping a discriminated union; `unknownFields()` runs the preprocess
+before walking, or an old `s3` item would report nothing), a `tams` output is in `outputs` with
+`storageRef` (required) and `tams` (always written, `{}` = every default), and the production's
+`tams` assignment always carries `feeds` with sources as `sourceRef`/`builtinSource`. Three rules:
+storage matching is per kind (identity and the name fallback both include `kind`), so a file item
+never matches, and a replace never rewrites, a connection of the other kind; `feeds.sources` are
+filtered to sources on the production's pads both on export and on apply (the pruning rule), and a
+file naming one that is not assigned is a 400, not a dropped entry; and a file with the OL-81
+layout (top-level `tams`, `"tams"` in `sections`, `production.tamsCapture`, `capture` on a source
+assignment) is refused before planning by `hasOl81Layout()` on the raw body — that check is the
+one place outside the OL-81 clean-up that names those keys, so `lib/config-import-plan.ts` is on
+`ol81-removed-grep.test.ts`'s `ALLOWED` list. AC7's round trip
+(`__tests__/config-tams.test.ts`) builds the restored instance from the apply's writes and compares
+the two exports with refs renamed through `refMap` and the secret markers cleared.
+
+## `feeds` on an output assignment does not mean "the TAMS output", and `recorderBlockId` does not mean "something records"
+
+Since OL-86 (#671) a `recording` assignment may carry `feeds: { program: false }`
+(`ProgramFeeds`, `PROGRAM_FLAG_OUTPUT_TYPES`), so `ProductionOutputAssignment.feeds` is
+`OutputFeeds | ProgramFeeds`. Code that looks for the TAMS assignment must check the output type
+(`assignedTypes`, `selectTamsOutput`) or, where no output doc is at hand, the shape with
+`isOutputFeeds()` (only `OutputFeeds` has `sources`), never `a.feeds !== undefined`. Read the
+recording flag with `recordsProgram(assignment)` (absent = on).
+
+With program off there is no program recorder, so `ProductionDoc.recorderBlockId` is unset while
+input recorders run. Gate the `recording` snapshot, the live part upload, its resume after a
+restart and the deactivate upload on `activationRecords(doc)` (program or inputs), not on
+`recorderBlockId`; `recorderBlockId` is only for program-specific work (split-now, the program
+live session).

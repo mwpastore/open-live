@@ -1,11 +1,11 @@
 import { randomUUID } from 'crypto';
 import type {
   ProductionDoc, SourceDoc, GraphicDoc, OutputDoc, ClipReference, ActivationWarning, AudioStreamNotAppliedReason,
-  RecorderType, ActiveInputRecording,
+  RecorderType, ActiveInputRecording, TamsCaptureRun, OutputFeeds,
 } from '../db/types.js';
 import { getSourcesDb, getGraphicsDb } from '../db/index.js';
 import { deserializeClipReference } from './clip-reference.js';
-import { StromClient, type BlockDefinition } from './strom.js';
+import { StromClient, StromClientError, type BlockDefinition } from './strom.js';
 import { config } from '../config.js';
 import { DEFAULT_FLOW, type FlowTopology } from './default-flow.js';
 import { decryptAddressPassphrase } from './srt-passphrase-crypto.js';
@@ -16,9 +16,15 @@ import { VIRTUAL_SOURCES, assignAudioChannels } from './audio-channels.js';
 import { assignReturnBuses, returnSendMatrix } from './return-feeds.js';
 import { buildStromPropsFromStore } from './audio-processing.js';
 import { withGuestSlotStudioInputSuffix } from './mixer-input-map.js';
+import { PREVIEW_STREAM_TYPES } from './commentator-preview.js';
 import { inputRecordingDir, inputRecordingPrefix, planInputRecordings } from './input-recording.js';
 import { assignPortsToFlow, unassignPortsFromFlow } from '../services/port-reservation.js';
 import { listenerPortRequest } from '../services/listener-ports.js';
+import { effectiveTamsOutputSettings, stromHasTamsCapture } from './tams-capture.js';
+import { buildTamsBlocks, selectTamsInputs, type TamsFlowParts, type TamsBlockConnection } from './tams-flow.js';
+import { discardTamsKey, pushTamsPat, resolveTamsConnection } from './tams-credentials.js';
+import { mergeFeeds, recordsProgram } from './output-feeds.js';
+import { scrubbedErrorMessage, truncateText } from './secret-scrub.js';
 import {
   conversationFlowDescription,
   conversationFlowOwner,
@@ -45,15 +51,24 @@ export interface ActivationResult {
   whepOutputEntries?: Array<{ outputId: string; endpointId: string }>;
   pgmWhepEndpointId?: string;
   /**
-   * ID of the recorder block wired into the flow — set only when a
-   * 'recording' output is assigned. The block records local segments in Strom;
+   * ID of the program recorder block wired into the flow — set only when a
+   * 'recording' output is assigned and records program (OL-86: not with
+   * `feeds.program: false`). The block records local segments in Strom;
    * open-live uploads them to MinIO while live and after deactivate (see
    * recording-uploader.ts, services/live-recording-upload.ts).
    */
   recorderBlockId?: string;
-  /** Which block {@link recorderBlockId} is (OL-32a, ADR-011); set with it. */
+  /**
+   * Which recorder this activation uses (OL-32a, ADR-011): the program
+   * recorder's block, and Live Recorder is what input recording needs. Set
+   * whenever a 'recording' output is assigned, with program off too (OL-86).
+   */
   recorderType?: RecorderType;
-  /** ID of the 'recording' OutputDoc the recorder block was built for (issue #534). */
+  /**
+   * ID of the 'recording' OutputDoc this activation records to (issue #534):
+   * program's and the inputs' upload target. Set whenever a 'recording'
+   * output is assigned, with program off too (OL-86).
+   */
   recorderOutputId?: string;
   /**
    * Relative media directory the recorder writes into (output_dir property). Used
@@ -62,8 +77,9 @@ export interface ActivationResult {
   recorderOutputDir?: string;
   /**
    * One entry per input recorded to its own files (OL-32, spec
-   * iso-input-recording.md §4.3). Empty unless this activation records program
-   * with Live Recorder and some assignment has `record: 'transcode'`.
+   * iso-input-recording.md §4.3). Empty unless a 'recording' output is
+   * assigned (program recorded or not, OL-86), Strom has Live Recorder and
+   * some assignment has `record: 'transcode'`.
    */
   inputRecorders: ActiveInputRecording[];
   /**
@@ -89,6 +105,14 @@ export interface ActivationResult {
   /** WHEP endpoint IDs for per-guest return outputs, keyed by the guest's mixerInput. */
   returnWhepEntries: Array<{ mixerInput: string; endpointId: string }>;
   /**
+   * WHEP endpoint IDs for commentator preview outputs, keyed by the previewed
+   * source's mixerInput — one per assignment with `commentatorPreview: true`
+   * whose source kind supports it (`PREVIEW_STREAM_TYPES`, commentator-preview.ts).
+   * `sourceId` is the source the output was built for, so a later live swap of
+   * that input to another source is not served the old source's tap.
+   */
+  previewWhepEntries: Array<{ mixerInput: string; sourceId: string; endpointId: string }>;
+  /**
    * Maps a stored `mixerInput` (e.g. 'video_in_15') to the COMPACT vision-mixer
    * pad index actually wired in the live Strom flow (issue #463). Studio allocates
    * guest slots from the top of the mixer-input range down (video_in_15,
@@ -110,6 +134,26 @@ export interface ActivationResult {
   fastWhepEntries: Array<{ mixerInput: string; endpointId: string }>;
   /** The running fast-feed router, when the conversation flow started. */
   fastFeedRouter?: FastFeedRouter;
+  /**
+   * What TAMS capture (OL-81) this activation built (spec §4.6 step 3,
+   * §5.1), persisted as `ProductionDoc.tamsCaptureRun`. Undefined when no TAMS
+   * block is in the running flow (capture off, unavailable, or the §4.6
+   * fallback ran). Holds no secret.
+   */
+  tamsCaptureRun?: TamsCaptureRun;
+  /**
+   * The Strom PAT key (= `flowId`) recorded in `tamsCredentialKeys` for this
+   * flow, when one was (an `osc` capture). The activation route discards it
+   * (DELETE on Strom, else `retireAt = now`) on every path that deletes the
+   * flow before the production goes live (security consult req. 7).
+   */
+  tamsCredentialKey?: string;
+}
+
+/** Optional inputs of {@link activateStromFlow}. */
+export interface ActivateStromFlowOptions {
+  /** The activation run's abort signal: stops the TAMS credential retries (spec §4.6). */
+  signal?: AbortSignal;
 }
 
 export type { ActivationWarning, AudioStreamNotAppliedReason };
@@ -268,11 +312,42 @@ const portLog = {
   warn: (obj: object, msg?: string) => console.warn('[flow-generator]', msg ?? '', obj),
 };
 
+/**
+ * The production's `tams` output and the feeds chosen for it (OL-82 spec
+ * §5.1 step 1): the first assignment, in `outputAssignments` order, whose
+ * output is of type `tams`. The assignment route allows one (`409`); a second
+ * one, possible only through a direct database edit, is ignored with a log
+ * line. An assignment without `feeds` (assigned before OL-82 ticket 3) reads
+ * as the defaults: program on, no sources.
+ */
+export function selectTamsOutput(
+  production: Pick<ProductionDoc, '_id' | 'outputAssignments'>,
+  outputDocs: readonly OutputDoc[] | undefined,
+): { output: OutputDoc; feeds: OutputFeeds } | null {
+  const byId = new Map((outputDocs ?? []).map((o) => [o._id, o]));
+  let found: { output: OutputDoc; feeds: OutputFeeds } | null = null;
+  for (const a of production.outputAssignments ?? []) {
+    const output = byId.get(a.outputId);
+    if (output?.outputType !== 'tams') continue;
+    if (found) {
+      console.warn('[flow-generator] More than one tams output assigned — using the first', {
+        productionId: production._id,
+        used: found.output._id,
+        ignored: output._id,
+      });
+      continue;
+    }
+    found = { output, feeds: mergeFeeds(a.feeds, undefined) };
+  }
+  return found;
+}
+
 export async function activateStromFlow(
   production: ProductionDoc,
   strom: StromClient,
   stromUrl?: string,
   outputDocs?: OutputDoc[],
+  options: ActivateStromFlowOptions = {},
 ): Promise<ActivationResult> {
   // Load all assigned real sources — skip any whose source doc no longer exists
   // (e.g. source was deleted while assigned to this production).
@@ -290,6 +365,23 @@ export async function activateStromFlow(
       console.warn(`[flow-generator] Source ${assignment.sourceId} (${assignment.mixerInput}) not found — skipping`);
     }
   }
+  // Assignments whose source doc is gone are left out of the flow ENTIRELY
+  // (issue #633): no input block, no mixer pad, no `mixerInputMap` entry, no
+  // multiview label. Keeping them in the pad compaction built a dead tile that
+  // Strom labelled with the raw source id. Every build step below works off
+  // `liveAssignments`; each dropped slot is reported as a `source-missing`
+  // activation warning.
+  const liveAssignments = production.sources.filter(
+    (a) => a.sourceId in VIRTUAL_SOURCES || sourceMap.has(a.sourceId),
+  );
+  const missingSourceWarnings: ActivationWarning[] = production.sources
+    .filter((a) => !(a.sourceId in VIRTUAL_SOURCES) && !sourceMap.has(a.sourceId))
+    .map((a) => ({
+      type: 'source-missing' as const,
+      mixerInput: a.mixerInput,
+      sourceId: a.sourceId,
+      message: `Input ${a.mixerInput} is assigned to source ${a.sourceId}, which no longer exists; the input was left out of this broadcast.`,
+    }));
 
   // Strom's block catalog, read lazily and at most once per activation: an
   // activation with no recorder and no SRT audio-stream selection never asks.
@@ -382,7 +474,7 @@ export async function activateStromFlow(
   // viewer — a return goes to exactly one guest's own WHEP output.
   const numCrewAuxBuses = numAuxBuses ?? 0;
   const returnBuses = assignReturnBuses(
-    production.sources,
+    liveAssignments,
     (id) => sourceMap.get(id) ?? (VIRTUAL_SOURCES[id] as SourceDoc | undefined),
     numCrewAuxBuses,
   );
@@ -592,7 +684,7 @@ export async function activateStromFlow(
 
   // Dynamically generate input blocks based on each source's streamType and wire
   // them to the correct mixer pad.
-  const sortedAssignments = [...production.sources].sort((a, b) =>
+  const sortedAssignments = [...liveAssignments].sort((a, b) =>
     a.mixerInput.localeCompare(b.mixerInput),
   );
 
@@ -615,7 +707,7 @@ export async function activateStromFlow(
     return m ? parseInt(m[1], 10) : null;
   };
   const mixerInputMap: Record<string, number> = {};
-  [...production.sources]
+  [...liveAssignments]
     .filter((a) => storedPadIndexOf(a.mixerInput) !== null)
     .sort((a, b) => storedPadIndexOf(a.mixerInput)! - storedPadIndexOf(b.mixerInput)!)
     .forEach((a, i) => { mixerInputMap[a.mixerInput] = i; });
@@ -625,8 +717,9 @@ export async function activateStromFlow(
 
   // Set num_inputs on the vision mixer so that EVERY (compacted) assigned pad
   // exists. All static template video inputs are stripped above, so no static pad
-  // count needed. Allowed values: 2, 4, 6, 8, … (non-live property — must be set
-  // at creation). Also set input_{N}_label for each assigned source so Strom
+  // count needed. Allowed values: any integer 2–16 (Strom MIN_NUM_INPUTS=2,
+  // MAX_NUM_INPUTS=16 — strom#488; non-live property — must be set at
+  // creation). Also set input_{N}_label for each assigned source so Strom
   // renders the name in the multiview overlay (verified: property format from
   // strom/backend/src/blocks/builtin/vision_mixer/properties.rs).
   //
@@ -655,6 +748,8 @@ export async function activateStromFlow(
   const guestSlotPadIndex = (mixerInput: string): number =>
     parseInt(/(\d+)$/.exec(mixerInput)?.[1] ?? '0', 10);
   const guestSlotNumber = new Map<string, number>();
+  // Numbered over ALL assignments (not `liveAssignments`) so the numbering stays
+  // identical to the controller's, which counts every returnFeed slot.
   [...production.sources]
     .filter((a) => !!a.returnFeed)
     .sort((a, b) => guestSlotPadIndex(b.mixerInput) - guestSlotPadIndex(a.mixerInput))
@@ -664,13 +759,13 @@ export async function activateStromFlow(
   // input recording's `sourceName` snapshot (OL-32, spec §3.1).
   const multiviewLabels = new Map<string, string>();
   if (mixerBlock && mixerBlockId) {
-    // Round up to Strom's allowed even range (2,4,6,8,10,…) and clamp to the
-    // MAX_NUM_INPUTS=16 ceiling. Rounding up only ever adds an unused (black,
-    // never-selectable) pad, so it can never remove a pad a source needs.
+    // Strom accepts any integer 2–16 (strom#488), so use the exact compacted count
+    // clamped to [MIN_NUM_INPUTS=2, MAX_NUM_INPUTS=16]. Do NOT round up to an even
+    // number: the extra pad renders as an unconfigured "In N" multiview tile
+    // (issue #676). A single source still gets 2 pads (Strom's minimum).
     // PiPs are a separate first-class concept in Strom 0.5+ — set via num_pips, NOT
     // by expanding num_inputs.
-    const roundedUp = numSourceInputs % 2 === 0 ? numSourceInputs : numSourceInputs + 1;
-    const numTotalInputs = Math.max(2, Math.min(16, roundedUp));
+    const numTotalInputs = Math.max(2, Math.min(16, numSourceInputs));
     const props = (mixerBlock['properties'] ?? {}) as Record<string, unknown>;
     props['num_inputs'] = String(numTotalInputs);
 
@@ -805,10 +900,14 @@ export async function activateStromFlow(
   // Maps mixerInput → time_offset block ID — returned so the WS layer can apply live changes.
   const sourceOffsetBlockIds: Record<string, string> = {};
   const sourceAudioOffsetBlockIds: Record<string, string> = {};
-  const warnings: ActivationWarning[] = [];
+  const warnings: ActivationWarning[] = [...missingSourceWarnings];
   // Maps mixerInput → builtin.media_player block ID for 'clip' sources — returned so the
   // clip cue/play control surface (#277/#278) can target the player block by mixer input.
   const clipPlayerBlockIds: Record<string, string> = {};
+  // Raw (pre-offset) pads of each source marked for a commentator preview. The
+  // preview encoder + WHEP output are emitted after the return outputs so they
+  // stack in the same output column.
+  const previewTaps: Array<{ mixerInput: string; sourceId: string; padIndex: number; videoPad: string; audioPad: string }> = [];
   // The pads that feed each arriving input's time_offset blocks, by stored
   // mixerInput: where an input recorder taps the feed as it arrived (OL-32,
   // spec §4.3). Only WHIP, SRT and EFP inputs are recordable.
@@ -977,6 +1076,9 @@ export async function activateStromFlow(
       clipPlayerBlockIds[assignment.mixerInput] = playerId;
       void clipRef;
       flow.links.push({ from: `${playerId}:video_out`, to: `${offsetId}:in` });
+      if (assignment.commentatorPreview && PREVIEW_STREAM_TYPES.has(source.streamType)) {
+        previewTaps.push({ mixerInput: assignment.mixerInput, sourceId: assignment.sourceId, padIndex, videoPad: `${playerId}:video_out`, audioPad: `${playerId}:audio_out` });
+      }
       const audioOffsetIdClip = `b-audio-offset-${padIndex}-${endpointSuffix}`;
       flow.blocks.push({
         id: audioOffsetIdClip,
@@ -1071,11 +1173,20 @@ export async function activateStromFlow(
           srt_uri: source.address || 'srt://127.0.0.1:5005?mode=caller',
           latency: source.latency ?? 125,
           ...(selectedAudio > 0 && { num_audio_tracks: selectedAudio + 1, map_audio_by_pid: true }),
+          // Strom 0.8.4's arrival retiming grays out decoded video in bursts of up to
+          // 2 s, every few seconds (Eyevinn/strom#1325). Off, tsdemux anchors once on
+          // the first packet, which can stamp a feed ahead after a stale start
+          // (Eyevinn/strom#813). A Strom without the property ignores it.
+          ...(source.streamType !== 'efp' && { arrival_retiming: false }),
         },
         position: { x: COL_INPUT, y: yPos },
       });
       flow.links.push({ from: `${inputId}:video_out`, to: `${offsetId}:in` });
       inputTaps.set(assignment.mixerInput, { video: `${inputId}:video_out`, audio: audioPad, padIndex, y: yPos });
+      // The preview carries the same (selected) audio stream the mixer gets, before its offset.
+      if (assignment.commentatorPreview && PREVIEW_STREAM_TYPES.has(source.streamType)) {
+        previewTaps.push({ mixerInput: assignment.mixerInput, sourceId: assignment.sourceId, padIndex, videoPad: `${inputId}:video_out`, audioPad });
+      }
       // Every audio output Strom creates must be linked exactly once (spec §5.3
       // rule 1, the group_out_N precedent): drain the unselected ones. async:
       // false so a drain that never gets a buffer cannot hold up preroll.
@@ -1230,7 +1341,13 @@ export async function activateStromFlow(
   let recorderOutputDir: string | undefined;
   let outputBlockIndex = 0;
   if (outputDocs && outputDocs.length > 0) {
-    for (const outputDoc of outputDocs) {
+    for (const storedOutputDoc of outputDocs) {
+      // SRT output URLs are stored with the passphrase encrypted (encv1:…, issue
+      // #260), exactly like source addresses. Decrypt a copy so Strom receives a
+      // usable srt_uri and the caller's doc is left as stored.
+      const outputDoc: OutputDoc = storedOutputDoc.url && (storedOutputDoc.outputType === 'mpegtssrt' || storedOutputDoc.outputType === 'efpsrt')
+        ? { ...storedOutputDoc, url: decryptAddressPassphrase(storedOutputDoc.url) }
+        : storedOutputDoc;
       // Sanitize the output doc ID for use in block/endpoint IDs: strip non-alphanumeric chars,
       // take the last 8 chars. This matters for '__whep__' (virtual) which contains underscores
       // that Strom may reject in endpoint_id.
@@ -1240,9 +1357,10 @@ export async function activateStromFlow(
         // VOD recording: emit a single recorder block that writes local
         // segments in Strom. open-live uploads them to object storage while
         // live and after deactivate (live-recording-upload.ts,
-        // recording-uploader.ts). Only one recorder is wired per production —
-        // extra 'recording' assignments are ignored so we never fan-out writes.
-        if (recorderBlockId) continue;
+        // recording-uploader.ts). Only one recording output is used per
+        // production — extra 'recording' assignments are ignored so we never
+        // fan-out writes.
+        if (recorderOutputId) continue;
         // Per-production output directory: recorder writes
         // {media_path}/{output_dir}/{filename_prefix}_{timestamp}_%05d.{ext} (Strom recorder.rs). We key
         // it by production id so segments are trivially locatable + uploadable.
@@ -1256,6 +1374,14 @@ export async function activateStromFlow(
         const catalog = await getStromBlocks();
         const blockIds = catalog ? new Set(catalog.map((b) => b.id)) : null;
         const useType = chooseRecorderType(blockIds);
+        if (!recordsProgram(production.outputAssignments?.find((a) => a.outputId === outputDoc._id))) {
+          // Program off (OL-86, `feeds.program: false`): no program recorder.
+          // The output still picks the storage the input recordings upload
+          // to, and the recorder type decides whether inputs can record.
+          recorderType = useType;
+          recorderOutputId = outputDoc._id;
+          continue;
+        }
         if (useType === 'liverecorder') {
           // Live Recorder (spec §4.2): fragmented MP4 through a live muxer, so a
           // quiet track never stalls the recording. It encodes raw audio to AAC
@@ -1361,7 +1487,7 @@ export async function activateStromFlow(
         // RTMP multi-destination (spec: rtmp-multi-destination.md, ADR-004).
         // One builtin.rtmp_output per assigned rtmp output, wired from the
         // program feed pad + main audio bus exactly like the SRT output. The
-        // stream key is decrypted and composed into rtmp_url ONLY here, at
+        // stream key is decrypted and composed into `location` ONLY here, at
         // generation time — never persisted composed. Skip a destination with
         // no key/ingestUrl (nothing to publish), mirroring the SRT no-url skip.
         const rtmp = outputDoc.rtmp;
@@ -1374,13 +1500,21 @@ export async function activateStromFlow(
           properties: {
             // Composed key-bearing URL — NEVER logged (safeFlowProjection strips
             // all block properties) and NEVER persisted (spec §Configuration).
-            rtmp_url: rtmpUrl,
+            // Property name and pads (`video_in`, `audio_in` — single audio pad,
+            // no `_0` suffix) follow Strom's builtin.rtmp_output definition
+            // (Eyevinn/strom backend/src/blocks/builtin/rtmp.rs, Strom#827).
+            location: rtmpUrl,
           },
           position: { x: COL_OUTPUT, y: ROW_START + outputBlockIndex * ROW_H },
         });
         outputBlockIndex++;
         if (pgmFeedPad) flow.links.push({ from: pgmFeedPad, to: `${blockId}:video_in` });
-        if (mainAudioSource) flow.links.push({ from: mainAudioSource, to: `${blockId}:audio_in_0` });
+        if (mainAudioSource) flow.links.push({ from: mainAudioSource, to: `${blockId}:audio_in` });
+      } else if (outputDoc.outputType === 'tams') {
+        // A tams output is not an output block on the program feed: its TAMS
+        // blocks are built from the output's settings and the assignment's
+        // feeds (OL-82 ticket 3, spec tams-storage-output.md §5). Nothing here.
+        continue;
       } else {
         // mpegtssrt or efpsrt — both use the MPEG-TS/SRT output block.
         // Skip if no URL — an empty srt_uri fails at GStreamer READY state.
@@ -1420,9 +1554,9 @@ export async function activateStromFlow(
   const inputRecorders: ActiveInputRecording[] = [];
   {
     const plan = planInputRecordings(
-      production.sources,
+      liveAssignments,
       (id) => sourceMap.get(id) ?? (VIRTUAL_SOURCES[id] as SourceDoc | undefined),
-      { recorderType, maxInputs: config.recordingMaxInputs },
+      { recorderType, maxInputs: config.recordingMaxInputs, programRecorded: recorderBlockId !== undefined },
     );
     warnings.push(...plan.warnings);
     const segmentProps = config.recordingSegmentSecs > 0
@@ -1518,6 +1652,40 @@ export async function activateStromFlow(
     }
   }
 
+  // Commentator preview outputs (`docs/specs/guest-calling-intercom.md`
+  // §"Commentator preview"). One builtin.videoenc + builtin.whep_output per
+  // marked source, fed from the input block's RAW pads — the same pads that
+  // feed the source's time_offset blocks (a pad may fan out to several links) —
+  // so the preview is neither delayed by the operator's offsets nor switched by
+  // the mixer. Audio is the source's own (undelayed) track: the one selected for
+  // the mixer (SRT/EFP audio-stream selection), or the clip's audio.
+  const previewWhepEntries: Array<{ mixerInput: string; sourceId: string; endpointId: string }> = [];
+  for (const tap of previewTaps) {
+    const endpointId = `whep-preview-${tap.padIndex}-${endpointSuffix}`;
+    const encId = `b-preview-enc-${tap.padIndex}-${endpointSuffix}`;
+    const blockId = `b-preview-${tap.padIndex}-${endpointSuffix}`;
+    const y = ROW_START + outputBlockIndex * ROW_H;
+    flow.blocks.push({
+      id: encId,
+      block_definition_id: 'builtin.videoenc',
+      name: `Enc Preview (${tap.mixerInput})`,
+      properties: { bitrate: 4000 },
+      position: { x: COL_OUTPUT - 200, y },
+    });
+    flow.blocks.push({
+      id: blockId,
+      block_definition_id: 'builtin.whep_output',
+      name: `Preview (${tap.mixerInput})`,
+      properties: { endpoint_id: endpointId, low_latency: true, mode: 'audio_video', num_audio_tracks: 1 },
+      position: { x: COL_OUTPUT, y },
+    });
+    flow.links.push({ from: tap.videoPad, to: `${encId}:video_in` });
+    flow.links.push({ from: `${encId}:encoded_out`, to: `${blockId}:video_in` });
+    flow.links.push({ from: tap.audioPad, to: `${blockId}:audio_in` });
+    previewWhepEntries.push({ mixerInput: tap.mixerInput, sourceId: tap.sourceId, endpointId });
+    outputBlockIndex++;
+  }
+
   // Fast return feeds (`returnFeed.lowLatency`): tap every audio channel's
   // direct out into a bridge here; the mix-minus and its WHEP outputs run in a
   // separate conversation flow, created once this flow has started.
@@ -1610,31 +1778,89 @@ export async function activateStromFlow(
     }
   }
 
-  // POST /api/flows takes the full Flow struct. The server requires 'id' in the
-  // body but overwrites it with a new UUID — always use created.flow.id for
-  // all subsequent calls.
-  const flowName = `${production.name}-${randomUUID().slice(0, 8)}`;
-  const created = await strom.flows.create({
-    id: randomUUID(),
-    name: flowName,
-    properties: {
-      description: `prod:${production._id}`,
-      ephemeral: true,
-      ...(clockType ? { clock_type: clockType } : {}),
-    },
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    elements: flow.elements as any,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    blocks: flow.blocks as any,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    links: flow.links as any,
-  });
+  // Capture to TAMS (OL-81, spec §4.1-§4.5). Built as a separate set of
+  // blocks/elements/links appended to the flow, so the §4.6 fallback can create
+  // the very same flow without them. Since OL-82 (tams-storage-output.md §5.1)
+  // the settings come from the production's `tams` output and what is captured
+  // from that assignment's `feeds`; read only when one is assigned and asks
+  // for something.
+  let tamsParts: TamsFlowParts | null = null;
+  let tamsConnection: TamsBlockConnection | null = null;
+  let tamsConnectionId: string | null = null;
+  const tamsOutput = selectTamsOutput(production, outputDocs);
+  const tamsFeeds = tamsOutput?.feeds;
+  const tamsSettings = effectiveTamsOutputSettings(tamsOutput?.output.tams);
+  const tamsAsked = tamsFeeds !== undefined
+    && (tamsFeeds.program || tamsFeeds.sources.some((id) => liveAssignments.some((a) => a.sourceId === id)));
+  if (tamsOutput && tamsFeeds && tamsAsked) {
+    if (!stromHasTamsCapture(await getStromBlocks())) {
+      warnings.push({
+        type: 'tams-capture-unavailable',
+        reason: 'strom-capability-missing',
+        message:
+          'TAMS capture is off for this broadcast: this Strom has no TAMS Output with segment_duration_ms ' +
+          'and tams_key (needs a Strom release after v0.8.4).',
+      });
+    } else {
+      const resolved = await resolveTamsConnection(tamsOutput.output.connectionId, {
+        productionId: production._id,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      if (!resolved.ok) {
+        warnings.push({ type: 'tams-capture-unavailable', reason: resolved.reason, message: resolved.message });
+      } else {
+        // Taps are AFTER the input's time_offset blocks (ADR-015 D4): what the
+        // mixer sees, so every angle and PGM line up at one TAI instant.
+        const selection = selectTamsInputs(
+          liveAssignments,
+          tamsFeeds.sources,
+          (mixerInput) => mixerInput in sourceOffsetBlockIds,
+          config.tamsMaxInputs,
+        );
+        warnings.push(...selection.warnings);
+        const program = tamsFeeds.program && mixerBlockId
+          ? { videoPad: `${mixerBlockId}:pgm_out`, audioPad: mainAudioSource }
+          : null;
+        const inputs = selection.selected.map((a) => {
+          const source = sourceMap.get(a.sourceId) ?? (VIRTUAL_SOURCES[a.sourceId] as SourceDoc | undefined);
+          const audioOffset = sourceAudioOffsetBlockIds[a.mixerInput];
+          return {
+            mixerInput: a.mixerInput,
+            sourceId: a.sourceId,
+            padIndex: parseInt(/video_in_(\d+)$/.exec(a.mixerInput)?.[1] ?? '0', 10),
+            name: multiviewLabels.get(a.mixerInput) ?? source?.name ?? a.mixerInput,
+            videoPad: `${sourceOffsetBlockIds[a.mixerInput]}:out`,
+            audioPad: audioOffset ? `${audioOffset}:out` : null,
+          };
+        });
+        if (program || inputs.length > 0) {
+          tamsConnection = resolved.connection;
+          tamsConnectionId = resolved.connectionId;
+          tamsParts = buildTamsBlocks({
+            productionId: production._id,
+            productionName: production.name,
+            endpointSuffix,
+            segmentMs: tamsSettings.segmentMs,
+            retentionS: tamsSettings.retentionS,
+            container: tamsSettings.container,
+            videoBitrateKbps: tamsSettings.videoBitrateKbps,
+            connection: resolved.connection,
+            ...(pgmFramerate !== undefined ? { pgmFramerate } : {}),
+            program,
+            inputs,
+            position: { x: COL_OUTPUT + 800, y: ROW_START, rowHeight: ROW_H },
+          });
+        }
+      }
+    }
+  }
+  // A static connection's decrypted token, scrubbed by value from any Strom
+  // error text below (consult req. 3). Local to this activation only.
+  const tamsSecrets = tamsConnection?.authMode === 'static' && tamsConnection.apiToken ? [tamsConnection.apiToken] : [];
 
-  const flowId = created.flow.id;
-
-  // Tell Strom which of our reserved ports this flow binds, so they are not
+  // Tell Strom which of our reserved ports a flow binds, so they are not
   // reclaimed under a running pipeline if this instance dies without releasing
-  // its reservation. Read back off the blocks we just sent rather than off the
+  // its reservation. Read back off the blocks we send rather than off the
   // source documents, so what is declared is exactly what the flow contains.
   // Best effort — the reservation is what actually holds the ports.
   const boundPorts = [
@@ -1646,26 +1872,146 @@ export async function activateStromFlow(
         .filter((port): port is number => port !== null && port > 0),
     ),
   ];
-  void assignPortsToFlow(portLog, flowId, boundPorts);
+
+  // POST /api/flows takes the full Flow struct. The server requires 'id' in the
+  // body but overwrites it with a new UUID — always use created.flow.id for
+  // all subsequent calls.
+  const createFlow = async (withTams: boolean): Promise<{ id: string; name: string; topology: Record<string, unknown> }> => {
+    const parts = withTams ? tamsParts : null;
+    const topology = {
+      elements: parts ? [...flow.elements, ...parts.elements] : flow.elements,
+      blocks: parts ? [...flow.blocks, ...parts.blocks] : flow.blocks,
+      links: parts ? [...flow.links, ...parts.links] : flow.links,
+    };
+    const flowName = `${production.name}-${randomUUID().slice(0, 8)}`;
+    let created: Awaited<ReturnType<StromClient['flows']['create']>>;
+    try {
+      created = await strom.flows.create({
+        id: randomUUID(),
+        name: flowName,
+        properties: {
+          description: `prod:${production._id}`,
+          ephemeral: true,
+          ...(clockType ? { clock_type: clockType } : {}),
+        },
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        elements: topology.elements as any,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        blocks: topology.blocks as any,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        links: topology.links as any,
+      });
+    } catch (err) {
+      // This request body holds a static connection's token in `api_token`,
+      // and Strom's error text may echo block properties. The caller logs what
+      // is thrown raw (`runActivationFlow`), so scrub it here (consult req. 3).
+      if (parts && tamsSecrets.length > 0) throw withTamsSecretsScrubbed(err, tamsSecrets);
+      throw err;
+    }
+    void assignPortsToFlow(portLog, created.flow.id, boundPorts);
+    return { id: created.flow.id, name: flowName, topology };
+  };
+
+  const first = await createFlow(tamsParts !== null);
+  let flowId = first.id;
+  let programFlowName = first.name;
+
+  // Spec §4.6 step 1: an osc capture needs the instance PAT registered on
+  // Strom under this flow id before the flow starts. The key is recorded in
+  // the production doc first; a failed push leaves capture `pending` (Strom
+  // parks the segments) and never holds the program back.
+  let tamsCredential: TamsCaptureRun['credential'] = 'n/a';
+  let tamsKeyRecorded = false;
+  if (tamsParts && tamsConnection?.authMode === 'osc') {
+    const push = await pushTamsPat(strom, production._id, flowId, options.signal);
+    tamsCredential = push.result;
+    tamsKeyRecorded = push.keyRecorded;
+  }
 
   try {
     await strom.flows.start(flowId);
   } catch (err) {
     // Log a sanitized flow projection — never log block properties (may contain SRT URIs, tokens, passphrases)
-    const safeFlow = safeFlowProjection(flow as unknown as Record<string, unknown>);
-    console.error('[flow-generator] Flow start failed. Flow topology (properties redacted):',
-      JSON.stringify(safeFlow, null, 2));
-    // Start failed — clean up the created flow so the endpoint isn't left registered
+    const safeFlow = safeFlowProjection(first.topology);
+    if (!tamsParts) {
+      console.error('[flow-generator] Flow start failed. Flow topology (properties redacted):',
+        JSON.stringify(safeFlow, null, 2));
+      // Start failed — clean up the created flow so the endpoint isn't left registered
+      try {
+        await strom.flows.delete(flowId);
+      } catch {
+        // ignore cleanup errors
+      }
+      throw err;
+    }
+
+    // Spec §4.6 step 2 (ADR-015 D8 / A4): the flow holds TAMS blocks, which
+    // can make Strom refuse it (a tams_key claim conflict, a TAMS-only build
+    // error). Delete it with its PAT key, and start the same flow once more
+    // without them: the program is never held back for TAMS capture.
+    const firstErr = truncateText(scrubbedErrorMessage(err, tamsSecrets), 200);
+    console.error('[flow-generator] Flow start failed with TAMS capture blocks; retrying without them', {
+      productionId: production._id,
+      stromFlowId: flowId,
+      firstErr,
+      flow: safeFlow,
+    });
     try {
       await strom.flows.delete(flowId);
     } catch {
       // ignore cleanup errors
     }
-    throw err;
+    // Flow B below declares the same reserved ports: drop flow A's declaration
+    // first, as deactivateStromFlow does (the program stays on air on B).
+    void unassignPortsFromFlow(portLog, flowId);
+    if (tamsKeyRecorded) await discardTamsKey(strom, production._id, flowId);
+    tamsParts = null;
+    tamsCredential = 'n/a';
+    tamsKeyRecorded = false;
+
+    let retryFlowId: string | undefined;
+    try {
+      // No PAT push for the fallback flow: it has no TAMS block (consult req. 7).
+      const retry = await createFlow(false);
+      retryFlowId = retry.id;
+      programFlowName = retry.name;
+      await strom.flows.start(retryFlowId);
+    } catch (retryErr) {
+      console.error('[flow-generator] Flow start without TAMS capture failed too', {
+        productionId: production._id,
+        firstErr,
+        retryErr: truncateText(scrubbedErrorMessage(retryErr, tamsSecrets), 200),
+      });
+      if (retryFlowId) {
+        try {
+          await strom.flows.delete(retryFlowId);
+        } catch {
+          // ignore cleanup errors
+        }
+        void unassignPortsFromFlow(portLog, retryFlowId);
+      }
+      throw retryErr;
+    }
+    flowId = retryFlowId;
+    warnings.push({
+      type: 'tams-capture-unavailable',
+      reason: 'strom-refused',
+      message: `TAMS capture is off for this broadcast: Strom refused the flow with TAMS capture (${firstErr}).`,
+    });
   }
 
+  const tamsCaptureRun: TamsCaptureRun | undefined = tamsParts && tamsConnectionId && tamsOutput
+    ? {
+        outputId: tamsOutput.output._id,
+        connectionId: tamsConnectionId,
+        segmentMs: tamsSettings.segmentMs,
+        credential: tamsCredential,
+        flows: tamsParts.flows,
+      }
+    : undefined;
+
   const fastFeedRouter = fastPlan
-    ? await startConversationFlow(strom, flowId, `${flowName}-conv`, fastPlan, clockType)
+    ? await startConversationFlow(strom, flowId, `${programFlowName}-conv`, fastPlan, clockType)
     : undefined;
 
   return {
@@ -1691,10 +2037,25 @@ export async function activateStromFlow(
       mode: rb.mode,
     })),
     returnWhepEntries,
+    previewWhepEntries,
     mixerInputMap,
+    ...(tamsCaptureRun ? { tamsCaptureRun } : {}),
+    ...(tamsKeyRecorded ? { tamsCredentialKey: flowId } : {}),
     fastWhepEntries: fastFeedRouter ? fastPlan!.entries : [],
     ...(fastFeedRouter && { fastFeedRouter }),
   };
+}
+
+/**
+ * `err` with `secrets` scrubbed by value from its message and stack, and no
+ * `cause` (OL-81 #647, consult req. 3). A `StromClientError` keeps its class
+ * and status; anything else becomes a plain `Error` of the same name.
+ */
+function withTamsSecretsScrubbed(err: unknown, secrets: ReadonlyArray<string>): Error {
+  if (err instanceof StromClientError) return StromClientError.withExtraScrubbed(err, secrets);
+  const copy = new Error(scrubbedErrorMessage(err, secrets));
+  if (err instanceof Error) copy.name = err.name;
+  return copy;
 }
 
 /**

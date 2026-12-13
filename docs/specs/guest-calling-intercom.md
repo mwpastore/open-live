@@ -279,6 +279,58 @@ returnMode: 'program' | 'program-minus';   // current mode of the picture feed's
   catalogue `whip` sources too, not only the virtual `Whip` source
   (`src/routes/productions.ts:296`).
 
+### Commentator preview (per source, opt-in)
+
+A remote commentator (a guest) usually comments on one incoming source, such as a stadium camera.
+Operators may delay sources with their `time_offset` blocks to bring commentary and picture into
+sync, and every WHEP output (program, multiview, monitor, guest returns) comes after those
+offsets. A commentator preview is an extra WHEP output of one source, fed from the source's input
+block — its video plus its own audio (for SRT, the audio stream selected for the mixer, see
+audio-stream selection) — before the offset blocks and outside the mixer, so the commentator
+watches the source undelayed and unswitched.
+
+- **Flag** — `commentatorPreview: true` on the source assignment
+  (`POST /api/v1/productions/:id/sources`). Accepted on SRT, EFP and clip sources, whose input is
+  a Strom block with raw pads; `400` on any other source (WHIP guest slots and contributors, HTML,
+  test patterns). Built at activation, so marking a source takes effect on the next activation;
+  unmarking stops new viewers at once. Re-assigning a marked input to another source while the
+  production is active also stops new viewers at once: the running output still carries the
+  previous source, so it is not served under the new source's name; the new source gets its
+  preview from the next activation.
+- **Flow** — per marked source a `builtin.videoenc` (4 Mbit/s, like `Enc View`) and a
+  `builtin.whep_output` (`low_latency`, one audio track), endpoint
+  `whep-preview-{pad}-{production suffix}`. The Strom URLs are stored as `previewWhepUrls`
+  (`{ mixerInput, sourceId, url, endpointId }`, `sourceId` = the source the output was built for)
+  on the production when it goes active and cleared on deactivate.
+- **Routes** — same server-scoped signaling proxy as the return picture (target derived from
+  `previewWhepUrls`, never `/whep-proxy?target=`; `Location` rewritten to the route's session
+  subpath; same `production_inactive` / `feed_unavailable` errors):
+
+  ```
+  POST/DELETE /api/v1/productions/:id/previews/:mixerInput/whep[/:sessionId]   # crew (shared key only)
+  POST/DELETE /api/v1/guests/:inviteId/previews/:mixerInput/whep[/:sessionId]  # guest token
+  ```
+
+- **Scoping** — the guest route needs the invite's live session and takes the production from the
+  invite, so a guest can watch any commentator preview of their own production and none of
+  another's. The minted session id is bound to the guest session (`previewWhepSessionIds`, per
+  mixerInput, next to `returnWhepSessionId`), and a guest DELETE of any other id is `403`. The crew
+  path is not guest-eligible.
+  - A guest page may open several of these at once (the return picture and one or more
+    previews), each request having read the guest session at the same `_rev`. A binding write
+    that gets a CouchDB `409` re-reads the session, requires it to be still live
+    (`state !== 'left'`), applies only its own key and retries (at most 4 writes), so no
+    concurrent binding is lost.
+  - Re-posting a preview for the same mixerInput without first deleting the old session (a
+    reconnect, for example) overwrites the stored id: the guest can then no longer tear the earlier
+    session down, and it lasts until Strom times it out (ICE consent). This matches
+    `returnWhepSessionId`; clients should DELETE before re-posting.
+- **Discovery** — the join and slot responses carry
+  `previews: { mixerInput; label; url }[]` (label = source name, url = the guest route), empty
+  unless the production is active. `feeds` is unchanged.
+- **Cost** — one extra 4 Mbit/s encode (and one WHEP output) per marked source, whether or not
+  anyone is watching, which is why it is opt-in.
+
 ### WebSocket — guest lifecycle and return events
 
 Add a broadcast event to the controller's event model (same `broadcast(productionId, {...})`
@@ -314,6 +366,9 @@ included in the connect-time sync:
 | 404  | production / invite / guest not found; no return on that input |
 | 409  | invite expired / capacity reached; production inactive (return feeds) |
 | 502/503 | Strom or intercom-manager unreachable |
+| 404  | `Talkback unavailable` — talkback routes only: intercom off, no line for the guest, or manager 404 ([guest-talkback §3.5](guest-talkback.md#35-error-code-additions)) |
+| 502  | talkback routes only: intercom-manager unreachable, 5xx, or `401` (`INTERCOM_WHIP_AUTH_KEY` mismatch) |
+| 503 + `Retry-After` | talkback routes only: intercom-manager rate limit (`429`) |
 
 ## Data Model
 
@@ -421,6 +476,21 @@ Guest calling is on by default (issue #391): the backend generates its invite-si
 first start and stores it in its own CouchDB (`src/lib/guest-signing-key.ts`), reusing it on
 restart. When intercom vars are unset, guest calling still works with WHIP video + WHEP return but
 no talkback line (feature degrades cleanly — the fallback is first-class by design).
+
+## Talkback client (addendum, issue #593)
+
+This spec covers line *provisioning*. How the guest page and Studio join the line is specified in
+the linked addendum [`guest-talkback.md`](guest-talkback.md) (Proposed), with
+[ADR-012](../decisions/ADR-012-guest-talkback-whip-whep-proxy.md). Once that addendum is accepted,
+it amends this spec in three places:
+
+- **Join no longer returns 502 for intercom.** An intercom-manager failure during provisioning
+  is logged, and join returns `200` without `intercomLine`. This replaces the "502/503 …
+  intercom-manager unreachable" behaviour for join in [Error codes](#error-codes).
+- **`intercomLine.joinUrl` is removed.** intercom-manager returns no join URL. Join instead adds
+  a server-issued `talkback { whipUrl?, whepUrl }` object.
+- **One line per guest slot (`guest-<mixerInput>`), reused on rejoin.** This replaces one line
+  per join named after the invite label.
 
 ## Open Questions
 

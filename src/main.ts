@@ -1,9 +1,13 @@
 import { config, objectStorageMissingVars } from './config.js';
 import { startIdleWatchdog } from './services/idle-watchdog.js';
 import { startGpuUsageSweep, stopGpuUsageSweep } from './services/gpu-usage.js';
+import { stopTamsCredentialSweep } from './services/tams-credential-sweep.js';
 import { startPortReservation, stopPortReservation } from './services/port-reservation.js';
+import { warmStromCapabilities } from './services/strom-capabilities.js';
 import { connectDbAndInit, startDbConnectRetry, stopDbConnectRetry } from './lib/post-connect-init.js';
 import { buildServer } from './server.js';
+import { isFatalStartupError } from './lib/fatal-startup-error.js';
+import { warnIfTamsConnectionKeySet } from './lib/tams-connection.js';
 
 async function main() {
   // API_KEY is required in production. Without it every route is unauthenticated,
@@ -72,6 +76,11 @@ async function main() {
     );
   }
 
+  // OL-82 (docs/specs/tams-storage-output.md §9.1): TAMS tokens moved to the
+  // storage-connection key source. Warn once if the removed variable is still
+  // set; the message names the variables only, never a value.
+  warnIfTamsConnectionKeySet((msg) => console.warn(`[tams] ${msg}`));
+
   // A partial MinIO config is treated as no object storage: recordings stay on
   // Strom and are never uploaded. Warn so a typo'd or forgotten var is visible.
   const missingStorageVars = objectStorageMissingVars();
@@ -89,11 +98,21 @@ async function main() {
   // lives in one idempotent helper shared with /api/v1/reconnect (issue #581).
   // If CouchDB is unreachable at startup, keep serving and retry in the
   // background so the instance recovers without a restart.
+  // A FatalStartupError (a bad setting such as an invalid COUCHDB_NAME with no
+  // `open-live` data to fall back to, OL-49) is not retried: the process exits.
+  const exitOnFatal = (): void => {
+    setTimeout(() => process.exit(1), 5000).unref();
+    process.exit(1);
+  };
   try {
     await connectDbAndInit(app.log);
   } catch (err: any) {
+    if (isFatalStartupError(err)) {
+      app.log.fatal('[db] %s', err.message);
+      exitOnFatal();
+    }
     app.log.error('[db] Failed to connect to CouchDB — continuing without database, retrying in background (status: %s)', err?.statusCode ?? err?.message ?? 'unknown');
-    startDbConnectRetry(app.log);
+    startDbConnectRetry(app.log, exitOnFatal);
   }
 
   startIdleWatchdog(app.log);
@@ -109,6 +128,8 @@ async function main() {
   // metering was enabled on this instance is ever reported.
   await startGpuUsageSweep(app.log);
   startPortReservation(app.log);
+  // Ask Strom about its capabilities (SRT modes, relays) now, so no request has to wait for it.
+  warmStromCapabilities();
   await app.listen({ port: config.port, host: '0.0.0.0' });
 
   // Graceful shutdown: release the Strom port lease so the range is free for
@@ -118,6 +139,7 @@ async function main() {
     setTimeout(() => process.exit(1), 5000).unref();
     void (async () => {
       stopGpuUsageSweep();
+      stopTamsCredentialSweep();
       stopDbConnectRetry();
       await stopPortReservation(app.log);
       await app.close();

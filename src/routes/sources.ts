@@ -1,17 +1,25 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { randomUUID } from 'crypto';
 import { z } from 'zod';
-import { getSourcesDb, getGatewaysDb, getDb } from '../db/index.js';
-import type { SourceDoc, ProductionDoc, HtmlSourceAuth } from '../db/types.js';
-import { updateProductionDoc } from './productions.js';
+import { getSourcesDb, getGatewaysDb, getDb, getStorageConnectionsDb } from '../db/index.js';
+import { type SourceDoc, type ProductionDoc, type HtmlSourceAuth, storageKind } from '../db/types.js';
+import { isDocNotFoundError } from '../lib/db-errors.js';
+import { DEFAULT_CONNECTION_ID } from '../lib/storage-connection.js';
+import { mutateProductionDoc, IDLE_PRODUCTION_STATUSES } from './productions.js';
+import { withSourcesPruned } from '../lib/output-feeds.js';
 import { graphicUrl, srtUrl } from '../lib/url-validation.js';
 import { deserializeClipReference } from '../lib/clip-reference.js';
 import { encryptAddressPassphrase, decryptAddressPassphrase } from '../lib/srt-passphrase-crypto.js';
 import { encryptHtmlAuthValue } from '../lib/html-auth-crypto.js';
-import { getPortReservation } from '../services/port-reservation.js';
-import { clashesAfterWrite, listenerPortRequest, resolveListenerAddress, usedListenerPorts } from '../services/listener-ports.js';
+import { srtWriteErrorBody, writeWithSrtAddress } from '../services/srt-address-write.js';
 import { getWhipIngestState } from '../services/whip-ingest-state.js';
-import { getAllClipStates } from '../services/clip-state.service.js';
+import { srtCapabilitiesFor } from '../services/strom-capabilities.js';
+import { resolveSrtConnect, type SrtStromInfo } from '../lib/srt-connect.js';
+import { config } from '../config.js';
+import { StromClient } from '../lib/strom.js';
+import { getStromToken } from '../lib/strom-token.js';
+import { discoverAudioStreams } from '../services/audio-stream-discovery.js';
+import { isClipPlaying } from '../services/clip-state.service.js';
 
 /**
  * Token-header name allowlist for a Design-B auth header (issue #314,
@@ -72,7 +80,7 @@ function validateSourceAddress(
   } else if (streamType === 'srt' || streamType === 'efp') {
     // SRT/EFP sources: must be a valid srt:// URI pointing to a non-private host
     try {
-      srtUrl(address);
+      srtUrl(address, { newValue: true });
     } catch (err) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['address'], message: err instanceof Error ? err.message : 'Invalid SRT source address' });
     }
@@ -225,6 +233,32 @@ async function isSourceInActiveProduction(sourceId: string): Promise<string | nu
 }
 
 /**
+ * Why a clip address's storage connection cannot back a clip, or null (OL-82
+ * spec §3.1 picker table). Only an `s3` reference with a `connectionId` that
+ * RESOLVES is checked: an unknown id stays a Cue-time error, as before
+ * (`clip-reference.ts`); a resolving `tams` connection is refused. An invalid
+ * address is left to the address validation.
+ */
+async function clipConnectionKindError(address: string): Promise<string | null> {
+  let connectionId: string | undefined;
+  try {
+    const ref = deserializeClipReference(address);
+    if (ref.type === 's3') connectionId = ref.connectionId;
+  } catch {
+    return null;
+  }
+  if (!connectionId || connectionId === DEFAULT_CONNECTION_ID) return null;
+  let kind: string;
+  try {
+    kind = storageKind(await getStorageConnectionsDb().get(connectionId));
+  } catch (err) {
+    if (isDocNotFoundError(err)) return null;
+    throw err;
+  }
+  return kind === 's3' ? null : `Storage connection ${connectionId} is a tams connection; a clip needs an s3 connection`;
+}
+
+/**
  * Name of an active production in which the clip source is currently `playing`
  * in some slot (per the in-memory clip-state registry, which tracks the loaded
  * source id as `clipId`), or null. Editing a clip source's address is allowed
@@ -239,7 +273,7 @@ async function clipSourcePlayingIn(sourceId: string): Promise<string | null> {
     fields: ['_id', 'name'],
   });
   for (const p of active.docs as unknown as Array<Pick<ProductionDoc, '_id' | 'name'>>) {
-    if (getAllClipStates(p._id).some((c) => c.state === 'playing' && c.clipId === sourceId)) return p.name;
+    if (isClipPlaying(p._id, sourceId)) return p.name;
   }
   return null;
 }
@@ -256,7 +290,7 @@ async function gatewayExists(gatewayId: string): Promise<boolean> {
   }
 }
 
-function toApi(doc: SourceDoc) {
+function toApi(doc: SourceDoc, strom?: SrtStromInfo) {
   // Strip internal-only fields: `_rev`/`type` (CouchDB bookkeeping) and
   // `authHeaderValueEnc` (the encrypted header credential — NEVER returned).
   const { _id, _rev, type, authHeaderValueEnc, auth, ...rest } = doc;
@@ -268,6 +302,18 @@ function toApi(doc: SourceDoc) {
     // plaintext passphrases pass through decryption unchanged.
     address: maskSrtPassphrase(decryptAddressPassphrase(rest.address)),
   };
+  // Read-only, derived dial-in address for SRT/EFP sources, the same shape as
+  // on SRT outputs (lib/srt-connect.ts): where the outside party sends to.
+  // For a relay address (`srt+relay://<id>[@<relay>]`) that is that relay's public
+  // address with `streamid=<id>`; never carries the passphrase.
+  if ((doc.streamType === 'srt' || doc.streamType === 'efp') && rest.address) {
+    const connect = resolveSrtConnect(decryptAddressPassphrase(rest.address), {
+      stromUrl: config.stromUrl,
+      srtPublicHost: config.srtPublicHost,
+      strom,
+    });
+    if (connect) api['connect'] = connect;
+  }
   if (auth !== undefined) {
     // Echo the masked auth: `header.valueSet` reflects whether a credential is
     // stored; the value itself is write-only and never included (issue #314).
@@ -329,7 +375,9 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
       fastify.log.warn({ err }, 'GET /api/v1/sources — DB query failed');
       return reply.status(503).send({ error: 'Database unavailable' });
     }
-    return reply.send((Array.isArray(result?.docs) ? result.docs : []).map(toApi));
+    const docs = Array.isArray(result?.docs) ? result.docs : [];
+    const strom = await srtCapabilitiesFor(docs.map((d) => d.address));
+    return reply.send(docs.map((doc) => toApi(doc, strom)));
   });
 
   // Create a source
@@ -345,27 +393,17 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
     if (body.audioStreamIndex !== undefined && !isSrt) {
       return reply.status(400).send({ error: 'audioStreamIndex is only valid for srt/efp sources', statusCode: 400 });
     }
+    if (body.streamType === 'clip') {
+      const kindError = await clipConnectionKindError(body.address);
+      if (kindError) return reply.status(400).send({ error: kindError, statusCode: 400 });
+    }
     const id = `src-${randomUUID()}`;
-    // A listener source binds a port on the shared Strom: it must lie inside this
-    // instance's lease and no other source or output may hold it. Port 0 asks
-    // for the lowest free one. Written, then checked again, because two clients
-    // registering at once can both be handed the same free port.
-    let used = isSrt ? await usedListenerPorts() : [];
-    for (let attempt = 0; ; attempt++) {
-      let address = body.address;
-      let port: number | null = null;
-      if (isSrt) {
-        const resolved = resolveListenerAddress(body.address, getPortReservation(), used);
-        if (!resolved.ok) {
-          return reply.status(resolved.statusCode).send({ error: resolved.error, statusCode: resolved.statusCode });
-        }
-        ({ address, port } = resolved);
-      }
+    const buildDoc = (address: string): SourceDoc => {
       const now = new Date().toISOString();
       // Translate any auth material into its stored form (header value encrypted
       // at rest, bound to the source id via GCM AAD; profile server-issued).
       const stored = body.auth !== undefined ? buildStoredAuth(body.auth, id, {}) : undefined;
-      const doc: SourceDoc = {
+      return {
         _id: id,
         type: 'source',
         name: body.name,
@@ -384,24 +422,35 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
         createdAt: now,
         updatedAt: now,
       };
-      const written = await getSourcesDb().insert(doc);
-      if (port === null) return reply.status(201).send(toApi(doc));
-      used = await usedListenerPorts();
-      const clash = clashesAfterWrite(used, { kind: 'source', id }, port);
-      if (!clash) return reply.status(201).send(toApi(doc));
-      await getSourcesDb().destroy(id, written.rev);
-      if (listenerPortRequest(body.address) !== 0 || attempt >= 3) {
-        return reply.status(409).send({ error: `SRT listener port ${port} is already used by ${clash.kind} "${clash.name}"`, statusCode: 409 });
-      }
-      fastify.log.warn({ port, clash }, 'listener port was taken while assigning it, choosing another');
+    };
+    if (!isSrt) {
+      const doc = buildDoc(body.address);
+      await getSourcesDb().insert(doc);
+      return reply.status(201).send(toApi(doc));
     }
+    // An SRT source may hold something on the shared Strom: a listener port
+    // (inside this instance's lease, `srt://:0` assigns the lowest free one) or
+    // a relay id (`srt+relay://auto` generates one, stored once and kept from
+    // then on). Neither may be held by another source or output.
+    const result = await writeWithSrtAddress({
+      address: body.address,
+      self: { kind: 'source', id },
+      log: fastify.log,
+      write: async (address) => {
+        const doc = buildDoc(address);
+        const written = await getSourcesDb().insert(doc);
+        return { value: doc, undo: async () => { await getSourcesDb().destroy(id, written.rev); } };
+      },
+    });
+    if (!result.ok) return reply.status(result.statusCode).send(srtWriteErrorBody(result));
+    return reply.status(201).send(toApi(result.value, await srtCapabilitiesFor([result.value.address])));
   });
 
   // Get a source
   fastify.get<{ Params: { id: string } }>('/api/v1/sources/:id', async (req, reply) => {
     try {
       const doc = await getSourcesDb().get(req.params.id);
-      return reply.send(toApi(doc));
+      return reply.send(toApi(doc, await srtCapabilitiesFor([doc.address])));
     } catch {
       return reply.status(404).send({ error: 'Source not found', statusCode: 404 });
     }
@@ -430,7 +479,9 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
           if (effectiveStreamType === 'html') {
             graphicUrl(effectiveAddress);
           } else if (effectiveStreamType === 'srt' || effectiveStreamType === 'efp') {
-            srtUrl(effectiveAddress);
+            // A sent address is checked as GStreamer reads it; the stored one
+            // (a patch without an address) only by the older, lenient rules.
+            srtUrl(effectiveAddress, { newValue: body.address !== undefined });
           } else if (effectiveStreamType === 'clip') {
             // clip sources carry a serialized typed ClipReference (JSON) in address.
             deserializeClipReference(effectiveAddress);
@@ -438,24 +489,23 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
         } catch (err) {
           return reply.status(400).send({ error: err instanceof Error ? err.message : 'Invalid source address' });
         }
-        // Re-check the port only when the address or stream type changes — a
-        // rename must not fail because an older source predates the lease. Port 0
-        // keeps the port the source already has when that is still valid.
-        if (
-          (body.address !== undefined || body.streamType !== undefined) &&
-          (effectiveStreamType === 'srt' || effectiveStreamType === 'efp')
-        ) {
-          const stored = doc.streamType === 'srt' || doc.streamType === 'efp' ? listenerPortRequest(doc.address) : null;
-          const resolved = resolveListenerAddress(effectiveAddress, getPortReservation(), await usedListenerPorts(), {
-            exclude: { kind: 'source', id: doc._id },
-            keep: stored,
-          });
-          if (!resolved.ok) {
-            return reply.status(resolved.statusCode).send({ error: resolved.error, statusCode: resolved.statusCode });
-          }
-          if (body.address !== undefined) body.address = resolved.address;
-        }
       }
+      if (effectiveStreamType === 'clip' && effectiveAddress && (body.address !== undefined || body.streamType !== undefined)) {
+        const kindError = await clipConnectionKindError(effectiveAddress);
+        if (kindError) return reply.status(400).send({ error: kindError, statusCode: 400 });
+      }
+      // An SRT address that holds something on the shared Strom (listener port,
+      // relay id) is resolved and checked whenever the address or the stream
+      // type changes, against the EFFECTIVE address: a patch that only turns a
+      // whip source into srt must not store `srt+relay://auto` literally or an id
+      // another document holds. A rename is not checked, so it never fails
+      // because an older source predates the lease. `:0` / `auto` keep what the
+      // source already holds.
+      const storedSrt = doc.streamType === 'srt' || doc.streamType === 'efp';
+      const resolveSrt =
+        !!effectiveAddress &&
+        (body.address !== undefined || body.streamType !== undefined) &&
+        (effectiveStreamType === 'srt' || effectiveStreamType === 'efp');
       // Auth material (issue #314): validated procedurally here because the
       // schema-level cross-check only fires when both address+streamType are in
       // the body. `auth` is only valid on an html source, and mode/shape must be
@@ -523,8 +573,31 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
           delete updated.authHeaderValueEnc;
         }
       }
+      if (resolveSrt) {
+        let rev = doc._rev;
+        const result = await writeWithSrtAddress({
+          address: effectiveAddress,
+          self: { kind: 'source', id: doc._id },
+          keepFrom: storedSrt ? doc.address : null,
+          log: fastify.log,
+          write: async (address) => {
+            // Unchanged and not re-submitted: keep the stored ciphertext as-is.
+            const keepStored = body.address === undefined && address === effectiveAddress;
+            const next: SourceDoc = { ...updated, _rev: rev, address: keepStored ? doc.address : encryptAddressPassphrase(address) };
+            rev = (await getSourcesDb().insert(next))?.rev ?? rev;
+            return {
+              value: next,
+              undo: async () => {
+                rev = (await getSourcesDb().insert({ ...doc, _rev: rev }))?.rev ?? rev;
+              },
+            };
+          },
+        });
+        if (!result.ok) return reply.status(result.statusCode).send(srtWriteErrorBody(result));
+        return reply.send(toApi(result.value, await srtCapabilitiesFor([result.value.address])));
+      }
       await getSourcesDb().insert(updated);
-      return reply.send(toApi(updated));
+      return reply.send(toApi(updated, await srtCapabilitiesFor([updated.address])));
     } catch (err: unknown) {
       if (err && typeof err === 'object' && 'statusCode' in err && (err as { statusCode: number }).statusCode === 404) {
         return reply.status(404).send({ error: 'Source not found', statusCode: 404 });
@@ -574,10 +647,12 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
     return reply.send(toApi(updated));
   });
 
-  // Read-only audio-stream discovery (ADR-006 Decision 3). The stream list is
-  // derived at read time, never persisted. Until the Strom probe capability
-  // exists (#516) it always reports `unavailable`; `selectedIndex` is local
-  // state and always present (absent audioStreamIndex => 0).
+  // Read-only audio-stream discovery (ADR-006 Decision 3, issue #631). The
+  // stream list is derived at read time from the live Strom flow's negotiated
+  // pad caps (`services/audio-stream-discovery.ts`), never persisted; when it
+  // cannot be read the answer is `unavailable` with the cause as `reason`.
+  // `selectedIndex` is local state and always present (absent
+  // audioStreamIndex => 0).
   fastify.get<{ Params: { id: string } }>('/api/v1/sources/:id/audio-streams', async (req, reply) => {
     let doc: SourceDoc;
     try {
@@ -588,12 +663,23 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
       }
       throw err;
     }
-    return reply.send({
-      selectedIndex: doc.audioStreamIndex ?? 0,
-      discovery: 'unavailable' as const,
-      reason: 'strom-probe-unsupported' as const,
-      streams: null,
+    const selectedIndex = doc.audioStreamIndex ?? 0;
+    const productions = doc.streamType === 'srt'
+      // findTrusted: operators are literals; doc._id is only a scalar value
+      // inside $elemMatch, never a selector fragment (#257).
+      ? (await getDb().findTrusted({
+          selector: { type: 'production', status: { $in: ['active', 'activating'] }, sources: { $elemMatch: { sourceId: doc._id } } },
+          fields: ['_id', 'sources', 'stromFlowId'],
+        })).docs as unknown as Array<Pick<ProductionDoc, '_id' | 'sources' | 'stromFlowId'>>
+      : [];
+    const result = await discoverAudioStreams(doc, productions, async () => {
+      const stromToken = await getStromToken(config.stromToken).catch(() => undefined);
+      return new StromClient({ baseUrl: config.stromUrl, token: stromToken });
     });
+    if (result.discovery === 'unavailable') {
+      req.log.debug({ sourceId: doc._id, reason: result.reason }, 'audio-stream discovery unavailable');
+    }
+    return reply.send({ selectedIndex, ...result });
   });
 
   // Design-C interactive-login provisioning — GATED. Stock upstream cefsrc has
@@ -654,21 +740,27 @@ const sourcesRoutes: FastifyPluginAsync = async (fastify) => {
         return reply.status(409).send({ error: `Source is in use by active production "${prod.name}"` });
       }
 
-      // Remove references from inactive productions and record a warning
+      // Remove references from every production that is not on air — `inactive`
+      // AND `ended` (a deactivated production, issue #633) — and record a
+      // warning. The filter and the warning are applied to the freshly read doc
+      // inside the retry loop, so two overlapping deletes both land.
       // findTrusted: operators are literals here; req.params.id is only ever a
       // scalar value inside $elemMatch, never a selector fragment (#257)
-      const inactiveProductions = await getDb().findTrusted({
-        selector: { type: 'production', status: 'inactive', 'sources': { $elemMatch: { sourceId: req.params.id } } },
-        fields: ['_id', 'name', 'sources', 'deletionWarnings'],
+      const idleProductions = await getDb().findTrusted({
+        selector: { type: 'production', status: { $in: [...IDLE_PRODUCTION_STATUSES] }, 'sources': { $elemMatch: { sourceId: req.params.id } } },
+        fields: ['_id'],
         limit: 100,
       });
-      for (const p of inactiveProductions.docs) {
-        const prod = p as unknown as ProductionDoc;
-        const warnings = prod.deletionWarnings ?? [];
-        warnings.push({ type: 'source', name: doc.name });
-        await updateProductionDoc(prod._id, {
-          sources: prod.sources.filter((s) => s.sourceId !== req.params.id),
-          deletionWarnings: warnings,
+      for (const p of idleProductions.docs) {
+        await mutateProductionDoc((p as unknown as Pick<ProductionDoc, '_id'>)._id, (prod) => {
+          if (!IDLE_PRODUCTION_STATUSES.includes(prod.status)) return null;
+          const sources = prod.sources.filter((s) => s.sourceId !== req.params.id);
+          if (sources.length === prod.sources.length) return null;
+          // Pruned from every `feeds.sources` in this same write (OL-82 spec §3.3).
+          return {
+            ...withSourcesPruned(prod, sources),
+            deletionWarnings: [...(prod.deletionWarnings ?? []), { type: 'source', name: doc.name }],
+          };
         });
       }
 

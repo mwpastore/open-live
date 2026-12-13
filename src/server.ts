@@ -34,11 +34,15 @@ import recordingsRoutes from './routes/recordings.js';
 import authRoutes from './routes/auth.js';
 import gatewaysRoutes from './routes/gateways.js';
 import storageConnectionsRoutes from './routes/storage-connections.js';
+import tamsStatusRoutes from './routes/tams-status.js';
+import intercomConnectionRoutes from './routes/intercom-connection.js';
 import clipsRoutes from './routes/clips.js';
 import guestsRoutes from './routes/guests.js';
 import guestPageRoutes from './routes/guest-page.js';
 import returnsRoutes from './routes/returns.js';
 import usageRoutes from './routes/usage.js';
+import configExportRoutes from './routes/config-export.js';
+import configImportRoutes from './routes/config-import.js';
 import controllerWs from './ws/controller.js';
 import gatewayHeartbeatWs from './ws/gateway-heartbeat.js';
 
@@ -99,11 +103,16 @@ function isGuestTokenAuthedPath(path: string): boolean {
   // session/return (guest return-mode switch, #300), session/mute (guest mic
   // mute toggle, #382), session/status (the guest's own on-air flag, #592),
   // and the guest-scoped WHIP publish + its session
-  // PATCH/DELETE and the return WHEP feeds (picture and
-  // fast) + their teardown (issue #423) — needed because the OSC ingress gate only passes `^/api/v1/guests`
+  // PATCH/DELETE, the return WHEP feeds (picture and fast) + their teardown
+  // (issue #423) and the commentator preview WHEP + its teardown — needed
+  // because the OSC ingress gate only passes `^/api/v1/guests`
   // (osaas-app#6143). Each handler verifies the per-invite token itself
   // (whip.ts / returns.ts), exactly like join/session.
-  return /^\/api\/v1\/guests\/[^/]+\/(join|slot|session|session\/return|session\/mute|session\/status|whip|returns\/(?:picture|fast)\/whep(?:\/[^/]+)?)$/.test(path);
+  // The talkback WHIP/WHEP proxy (issue #599, guest-talkback spec §3.2) is the
+  // POST on `talkback/{whip|whep}` and the DELETE on its UUID-shaped session
+  // child only: anything else under `talkback/` (a non-UUID tail, an extra
+  // segment) stays behind the shared API_KEY.
+  return /^\/api\/v1\/guests\/[^/]+\/(join|slot|session|session\/return|session\/mute|session\/status|whip|returns\/(?:picture|fast)\/whep(?:\/[^/]+)?|previews\/[^/]+\/whep(?:\/[^/]+)?|talkback\/(?:whip|whep)(?:\/[0-9a-fA-F-]{36})?)$/.test(path);
 }
 
 // Sentinel subprotocols used to carry the API key through the
@@ -207,10 +216,16 @@ function deriveAuthContext(
   return { authMethod: 'none' };
 }
 
-export async function buildServer() {
+/** Test seam: `logStream` receives the server's log lines (the key-never-leaks test, issue #599). */
+export interface BuildServerOptions {
+  logStream?: { write(line: string): void };
+}
+
+export async function buildServer(opts: BuildServerOptions = {}) {
   const fastify = Fastify({
     logger: {
       level: config.logLevel,
+      ...(opts.logStream ? { stream: opts.logStream } : {}),
       // Defence-in-depth: strip credentials from any log object regardless of
       // call site, in case a raw flow/source/error escapes explicit redaction.
       // Field names mirror the sensitive keys in src/lib/log-redact.ts.
@@ -231,6 +246,39 @@ export async function buildServer() {
           'secretKey',
           'secretKeyEnc',
           'address',
+          // Talkback proxy's intercom-manager WHIP/WHEP Bearer (issue #599),
+          // next to the other intercom credential (INTERCOM_MANAGER_TOKEN is
+          // covered by the `token` paths).
+          'INTERCOM_WHIP_AUTH_KEY',
+          'intercomWhipAuthKey',
+          '*.INTERCOM_WHIP_AUTH_KEY',
+          '*.intercomWhipAuthKey',
+          // Runtime intercom connection (issue #617): the stored ciphertext
+          // fields, the write-only request fields and the resolved Bearer
+          // source. Redact paths match exact keys, so each is named.
+          'tokenEnc',
+          'whipKeyEnc',
+          'whipKey',
+          'apiKey',
+          'credential',
+          '*.tokenEnc',
+          '*.whipKeyEnc',
+          '*.whipKey',
+          '*.apiKey',
+          '*.credential',
+          // TAMS connections (OL-81, issue #645): the stored ciphertext is
+          // `tokenEnc` (above); the write-only request field is `token` (the
+          // `token` paths) and the Strom block property carrying a static
+          // gateway token is `api_token`.
+          'api_token',
+          '*.api_token',
+          '*.properties.api_token',
+          // The OSC PAT pushed to Strom per flow (OL-81 #647, ADR-015 D7a):
+          // the `PUT /api/osc/pat/{key}` body field and the config key.
+          'pat',
+          '*.pat',
+          'oscPat',
+          '*.oscPat',
           '*.srt_uri',
           '*.passphrase',
           '*.streamid',
@@ -282,6 +330,11 @@ export async function buildServer() {
     origin: corsOrigins,
     methods: ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization'],
+    // Studio runs on a different origin, and browsers hide response headers
+    // that are not CORS-safelisted unless they are exposed. Studio reads
+    // Location from the talkback 201 to DELETE the session later, and
+    // Retry-After from a 503 to back off.
+    exposedHeaders: ['Location', 'Retry-After', 'ETag'],
     // The studio calls POST /api/v1/auth/token with `credentials: 'include'`
     // to ride the OSC proxy/same-origin session (open-live-studio's sat.ts).
     // With this false, @fastify/cors omits Access-Control-Allow-Credentials
@@ -535,11 +588,15 @@ export async function buildServer() {
   await fastify.register(authRoutes);
   await fastify.register(gatewaysRoutes);
   await fastify.register(storageConnectionsRoutes);
+  await fastify.register(intercomConnectionRoutes);
+  await fastify.register(tamsStatusRoutes);
   await fastify.register(clipsRoutes);
   await fastify.register(guestsRoutes);
   await fastify.register(guestPageRoutes);
   await fastify.register(returnsRoutes);
   await fastify.register(usageRoutes);
+  await fastify.register(configExportRoutes);
+  await fastify.register(configImportRoutes);
   await fastify.register(controllerWs);
   await fastify.register(gatewayHeartbeatWs);
 

@@ -1,11 +1,12 @@
 /**
- * A `recording` output with a named storage connection needs that connection to
- * exist and name a bucket (issue #534); with none it is accepted and stays on Strom. No `MINIO_*` env is set here.
- * CouchDB is mocked.
+ * A `recording` output needs a storage target (issue #534): the MINIO_* env
+ * store, or a storage connection that exists. No `MINIO_*` env is set here, so
+ * only a storage connection makes a recording output valid. CouchDB is mocked.
  */
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import type { OutputDoc, StorageConnectionDoc } from '../db/types.js';
+import type { OutputDoc, S3StorageConnectionDoc, StorageConnectionDoc, TamsStorageConnectionDoc } from '../db/types.js';
+import { config } from '../config.js';
 
 const TEST_API_KEY = 'test-secret-key';
 process.env['API_KEY'] = TEST_API_KEY;
@@ -55,11 +56,18 @@ vi.mock('../ws/controller.js', () => ({
 const AUTH = { authorization: `Bearer ${TEST_API_KEY}` };
 let app: FastifyInstance;
 
-function connection(id: string, over: Partial<StorageConnectionDoc> = {}): StorageConnectionDoc {
+function connection(id: string, over: Partial<S3StorageConnectionDoc> = {}): S3StorageConnectionDoc {
   return {
     _id: id, type: 'storage-connection', name: id, endpoint: 's3.example.com', useSsl: true,
     region: 'eu-west-1', accessKey: 'AK', secretKeyEnc: 'encv1:zzz', defaultBucket: 'vod',
     role: 'recording', createdAt: 'x', updatedAt: 'x', ...over,
+  };
+}
+
+function tamsConnection(id: string): TamsStorageConnectionDoc {
+  return {
+    _id: id, type: 'storage-connection', kind: 'tams', name: id, gatewayUrl: 'https://tams.example.com',
+    authMode: 'static', modeOverridden: false, createdAt: 'x', updatedAt: 'x',
   };
 }
 
@@ -69,6 +77,7 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
+  (config as Record<string, unknown>)['recordingLocalOnly'] = false;
   outputs.clear();
   connections.clear();
   outputsDb.insert.mockClear();
@@ -86,7 +95,28 @@ describe('POST /api/v1/outputs (recording)', () => {
     expect(res.json().outputType).toBe('recording');
   });
 
-  it('creates a recording output without a connectionId when MINIO_* is not set', async () => {
+  it('400s without a connectionId, naming both MINIO_* and storage connections', async () => {
+    const res = await app.inject({
+      method: 'POST', url: '/api/v1/outputs', headers: AUTH,
+      payload: { name: 'VOD', outputType: 'recording' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toContain('MINIO_*');
+    expect(res.json().error).toContain('storage connection');
+    expect(outputsDb.insert).not.toHaveBeenCalled();
+  });
+
+  it('400s with the reserved "default" connection when MINIO_* is not set', async () => {
+    const res = await app.inject({
+      method: 'POST', url: '/api/v1/outputs', headers: AUTH,
+      payload: { name: 'VOD', outputType: 'recording', connectionId: 'default' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toContain('MINIO_*');
+  });
+
+  it('creates a recording output without a connectionId when RECORDING_LOCAL_ONLY is on', async () => {
+    (config as Record<string, unknown>)['recordingLocalOnly'] = true;
     const res = await app.inject({
       method: 'POST', url: '/api/v1/outputs', headers: AUTH,
       payload: { name: 'VOD', outputType: 'recording' },
@@ -95,7 +125,8 @@ describe('POST /api/v1/outputs (recording)', () => {
     expect(outputsDb.insert).toHaveBeenCalledTimes(1);
   });
 
-  it('creates a recording output with the reserved "default" connection when MINIO_* is not set', async () => {
+  it('creates a recording output with the reserved "default" connection when RECORDING_LOCAL_ONLY is on', async () => {
+    (config as Record<string, unknown>)['recordingLocalOnly'] = true;
     const res = await app.inject({
       method: 'POST', url: '/api/v1/outputs', headers: AUTH,
       payload: { name: 'VOD', outputType: 'recording', connectionId: 'default' },
@@ -158,5 +189,28 @@ describe('PATCH /api/v1/outputs/:id (recording connectionId)', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().name).toBe('Renamed');
+  });
+
+  it('400s a tams storage connection (OL-82) and writes nothing', async () => {
+    connections.set('stconn-T', tamsConnection('stconn-T'));
+    const res = await app.inject({
+      method: 'PATCH', url: '/api/v1/outputs/output-rec', headers: AUTH, payload: { connectionId: 'stconn-T' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toBe('Storage connection stconn-T is a tams connection; a recording needs an s3 connection');
+    expect(outputsDb.insert).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/v1/outputs (recording on a tams connection, OL-82)', () => {
+  it('400s and writes nothing', async () => {
+    connections.set('stconn-T', tamsConnection('stconn-T'));
+    const res = await app.inject({
+      method: 'POST', url: '/api/v1/outputs', headers: AUTH,
+      payload: { name: 'VOD', outputType: 'recording', connectionId: 'stconn-T' },
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json().error).toBe('Storage connection stconn-T is a tams connection; a recording needs an s3 connection');
+    expect(outputsDb.insert).not.toHaveBeenCalled();
   });
 });

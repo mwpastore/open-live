@@ -46,10 +46,28 @@ describe('redactSensitive', () => {
     expect(JSON.stringify(out)).not.toContain('TOPSECRET-PW');
   });
 
+  it('redacts the talkback WHIP key in env and config form (issue #599)', () => {
+    const out = redactSensitive({
+      INTERCOM_WHIP_AUTH_KEY: 'whip-canary',
+      config: { intercomWhipAuthKey: 'whip-canary', intercomManagerUrl: 'https://x' },
+    });
+    expect(JSON.stringify(out)).not.toContain('whip-canary');
+  });
+
   it('preserves non-object primitives', () => {
     expect(redactSensitive('plain')).toBe('plain');
     expect(redactSensitive(42)).toBe(42);
     expect(redactSensitive(null)).toBe(null);
+  });
+});
+
+describe('redactSensitive — TAMS connections (OL-81, spec §5.1)', () => {
+  it('redacts tokenEnc and a TAMS Output block api_token', () => {
+    const out = redactSensitive({
+      tokenEnc: 'encv1:tams-canary',
+      blocks: [{ id: 'b-tams-pgm', properties: { api_token: 'tams-canary', gateway_url: 'https://g' } }],
+    });
+    expect(JSON.stringify(out)).not.toContain('tams-canary');
   });
 });
 
@@ -149,5 +167,12 @@ describe('authenticated HTML source token redaction (Design D, #315)', () => {
     // structured-log redactor must scrub the canary.
     expect(JSON.stringify(safeFlowProjection(flow))).not.toContain(CANARY);
     expect(JSON.stringify(redactSensitive(flow))).not.toContain(CANARY);
+  });
+});
+
+describe('redactSensitive — runtime intercom connection fields (issue #617)', () => {
+  it.each(['tokenEnc', 'whipKeyEnc', 'whipKey', 'apiKey', 'credential'])('redacts %s', (field) => {
+    const out = redactSensitive({ connection: { [field]: 'intercom-SECRET', url: 'https://ic.example.com' } });
+    expect(JSON.stringify(out)).not.toContain('intercom-SECRET');
   });
 });

@@ -10,7 +10,7 @@
  */
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import type { FastifyInstance } from 'fastify';
-import type { StorageConnectionDoc, SourceDoc } from '../db/types.js';
+import type { S3StorageConnectionDoc, SourceDoc } from '../db/types.js';
 
 const TEST_API_KEY = 'test-secret-key';
 process.env['API_KEY'] = TEST_API_KEY;
@@ -22,7 +22,7 @@ process.env['MINIO_ACCESS_KEY'] = 'AKIADEFAULT';
 process.env['MINIO_SECRET_KEY'] = 'defaultsecret';
 process.env['MINIO_BUCKET'] = 'default-bucket';
 
-const store = new Map<string, StorageConnectionDoc>();
+const store = new Map<string, S3StorageConnectionDoc>();
 const sourcesDocs: Array<Pick<SourceDoc, 'address'>> = [];
 const outputsDocs: Array<Record<string, unknown>> = [];
 const recordingsDocs: Array<Record<string, unknown>> = [];
@@ -33,7 +33,7 @@ const storageDb = {
     if (!doc) throw Object.assign(new Error('not_found'), { statusCode: 404 });
     return doc;
   }),
-  insert: vi.fn(async (doc: StorageConnectionDoc) => {
+  insert: vi.fn(async (doc: S3StorageConnectionDoc) => {
     store.set(doc._id, { ...doc, _rev: '1-x' });
     return { ok: true, id: doc._id, rev: '1-x' };
   }),
@@ -200,6 +200,30 @@ describe('DELETE /api/v1/storage-connections/:id (referential integrity)', () =>
     expect(res.statusCode).toBe(409);
     expect(res.json().references.outputs).toBe(1);
     expect(store.has(id)).toBe(true);
+  });
+
+  it('409s when referenced by a tams output (OL-82 ticket 2)', async () => {
+    const id = seed();
+    outputsDocs.push({ _id: 'output-tams', outputType: 'tams', connectionId: id });
+    const res = await app.inject({ method: 'DELETE', url: `/api/v1/storage-connections/${id}`, headers: AUTH });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().references.outputs).toBe(1);
+    expect(res.json().error).toBe('Storage connection is referenced by 0 source(s), 1 output(s), 0 recording(s) and cannot be deleted');
+    expect(store.has(id)).toBe(true);
+  });
+
+  it('counts only recording and tams outputs as references', async () => {
+    const id = seed();
+    outputsDocs.push({ _id: 'output-rec', outputType: 'recording', connectionId: id });
+    outputsDocs.push({ _id: 'output-tams', outputType: 'tams', connectionId: id });
+    outputsDocs.push({ _id: 'output-whep', outputType: 'whep', connectionId: id });
+    const res = await app.inject({ method: 'DELETE', url: `/api/v1/storage-connections/${id}`, headers: AUTH });
+    expect(res.statusCode).toBe(409);
+    expect(res.json().references.outputs).toBe(2);
+    expect(outputsDb.find).toHaveBeenLastCalledWith(expect.objectContaining({
+      selector: { type: 'output', connectionId: id },
+      limit: 1000,
+    }));
   });
 
   it('409s when referenced by an s3 clip source (connectionId inside the address JSON)', async () => {

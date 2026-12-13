@@ -267,7 +267,23 @@ export interface GraphicDoc {
 
 // --------------- Output types ---------------
 
-export type OutputType = 'mpegtssrt' | 'efpsrt' | 'whep' | 'recording' | 'rtmp';
+export type OutputType = 'mpegtssrt' | 'efpsrt' | 'whep' | 'recording' | 'rtmp' | 'tams';
+
+/**
+ * `OutputDoc.tams` — the stored writing settings of a `tams` output (OL-82,
+ * `docs/specs/tams-storage-output.md` §3.2, §4.1). An absent field means the
+ * instance default (`TAMS_SEGMENT_MS`, `TAMS_RETENTION_S`,
+ * `TAMS_VIDEO_BITRATE_KBPS`; `container` `mpegts`). Holds no secret.
+ */
+export interface TamsOutputSettings {
+  /** 200 to 10 000. */
+  segmentMs?: number;
+  /** 0 (keep all) or 30 to 2 592 000. */
+  retentionS?: number;
+  container?: TamsContainer;
+  /** 500 to 50 000. */
+  videoBitrateKbps?: number;
+}
 
 /**
  * Platform preset for an RTMP destination (spec: rtmp-multi-destination.md,
@@ -337,8 +353,15 @@ export interface OutputDoc {
    * its segments to (issue #520, OL-21). Present only on `recording` outputs;
    * absent = the implicit default connection built from the env, exactly as
    * today. Stamped onto each {@link RecordingDoc} written by this output.
+   * Required on a `tams` output, where it names a `kind: 'tams'` storage
+   * connection (OL-82).
    */
   connectionId?: string;
+  /**
+   * Writing settings of a `tams` output (OL-82). Present only when
+   * `outputType === 'tams'`; absent field = instance default.
+   */
+  tams?: TamsOutputSettings;
   /**
    * Derived output health (issue #255). Optional; when absent, read as
    * `unknown`. Computed on read from the owning production's live flow state
@@ -349,8 +372,57 @@ export interface OutputDoc {
   updatedAt: string;
 }
 
+/**
+ * Output types that take more than one feed, so their production assignment
+ * carries {@link OutputFeeds} (OL-82, `docs/specs/tams-storage-output.md`
+ * §3.3). `recording` does not: it takes the program-only flag
+ * ({@link PROGRAM_FLAG_OUTPUT_TYPES}, OL-86), and the inputs it records are
+ * chosen with each source's `record`.
+ */
+export const MULTI_FEED_OUTPUT_TYPES: ReadonlySet<OutputType> = new Set<OutputType>(['tams']);
+
+/**
+ * Output types whose production assignment may carry {@link ProgramFeeds}
+ * (OL-86, open-live#671): whether the output records program. Stored only when
+ * program is off; absent = program on, so no migration is needed.
+ */
+export const PROGRAM_FLAG_OUTPUT_TYPES: ReadonlySet<OutputType> = new Set<OutputType>(['recording']);
+
+/**
+ * `feeds` of a {@link PROGRAM_FLAG_OUTPUT_TYPES} assignment (OL-86): only the
+ * program switch. Never has `sources` (refused with 400: the inputs a
+ * recording output records are chosen with each source's `record`).
+ */
+export interface ProgramFeeds {
+  program: boolean;
+}
+
+/**
+ * What a multi-feed output receives from the production (OL-82 spec §3.3):
+ * the program and/or any of the production's sources.
+ */
+export interface OutputFeeds extends ProgramFeeds {
+  /**
+   * Source ids (`SourceDoc._id` or a built-in id: 'Whip', '__test1__',
+   * '__test2__'), not mixer inputs, so swapping the source on a pad never
+   * sends a different source into a ticked slot. De-duplicated, in the order
+   * given; an id leaves this list in the same write that unassigns it from the
+   * production's last pad.
+   */
+  sources: string[];
+}
+
 export interface ProductionOutputAssignment {
   outputId: string;      // references OutputDoc._id
+  /**
+   * On outputs in {@link MULTI_FEED_OUTPUT_TYPES}: {@link OutputFeeds}, always
+   * present (defaults filled in: program on, no sources) on a `tams`
+   * assignment. On outputs in {@link PROGRAM_FLAG_OUTPUT_TYPES}:
+   * {@link ProgramFeeds}, stored only as `{ program: false }`; absent =
+   * program on. Absent on every other output. Read at activation (OL-82 spec
+   * §3.3, §5; OL-86).
+   */
+  feeds?: OutputFeeds | ProgramFeeds;
 }
 
 // --------------- Recording (VOD) types ---------------
@@ -445,7 +517,7 @@ export type InputRecordMode = 'off' | 'transcode';
 
 /**
  * One input the running activation records (OL-32, spec §3.2). Written on
- * activate with `recorderBlockId`, cleared on deactivate. `recorderBlockId` and
+ * activate (with or without a program recorder, OL-86), cleared on deactivate. `recorderBlockId` and
  * `outputDir` are internal and stripped from production responses.
  */
 export interface ActiveInputRecording {
@@ -575,6 +647,13 @@ export interface GuestSessionDoc {
   /** Reference into intercom-manager, when a talkback line is provisioned (later sub-issue). */
   intercomLineId?: string;
   /**
+   * The intercom production grouping `intercomLineId` belongs to (issue #617).
+   * After the intercom connection is repointed, the production gets a new
+   * grouping on the new manager; a session whose line belongs to the old one
+   * must not be proxied there. Absent on sessions written before #617.
+   */
+  intercomLineProductionId?: string;
+  /**
    * Whether the guest has muted their microphone from the guest page (issue #382).
    * The guest reports every mute change via `PUT /guests/:inviteId/session/mute`;
    * this is surfaced to the operator in `GUEST_STATE` and the guests projection.
@@ -600,6 +679,26 @@ export interface GuestSessionDoc {
    * caller-supplied :sessionId for another guest's feed.
    */
   returnWhepSessionId?: string;
+  /**
+   * Strom WHEP session ids of this guest's commentator preview feeds, keyed by
+   * the previewed source's mixerInput. Bound on
+   * `POST /api/v1/guests/:inviteId/previews/:mixerInput/whep` so the matching
+   * DELETE can verify the guest tears down only THEIR OWN preview session
+   * (same binding as `returnWhepSessionId`, issue #380). Kept separate from
+   * the return binding because a commentator may watch the return and one or
+   * more previews at the same time.
+   */
+  previewWhepSessionIds?: Record<string, string>;
+  /**
+   * intercom-manager WHIP session id of this guest's talkback publish
+   * (guest-talkback spec §3.2/§4, issue #599). Bound on `POST
+   * /guests/:inviteId/talkback/whip` so the matching DELETE can verify the
+   * guest owns it, and replaced (old manager session DELETEd) on a new POST.
+   * Internal — stripped from `sessionToApi`.
+   */
+  talkbackWhipSessionId?: string;
+  /** intercom-manager WHEP session id of this guest's talkback listen (as above). Internal. */
+  talkbackWhepSessionId?: string;
   /** Strom WHEP session id of this guest's most recent fast return feed; same role as `returnWhepSessionId`. */
   fastWhepSessionId?: string;
   createdAt: string;
@@ -711,12 +810,27 @@ export type StorageConnectionRole = 'clip' | 'recording' | 'both';
  * `src/lib/storage-connection-crypto.ts`), NEVER returned by any route (the API
  * exposes only `secretKeySet: boolean`), and NEVER logged (`secret` substring
  * redaction in `src/lib/log-redact.ts` and the Fastify logger redact paths).
+ *
+ * OL-82 (`docs/specs/tams-storage-output.md` §4.1): the document is a union on
+ * `kind` — `s3` (absent on every older document) or `tams` (a TAMS gateway).
+ * Code decides the kind only through {@link storageKind}; every S3 path throws
+ * `StorageConnectionKindError` for a `tams` document.
  */
-export interface StorageConnectionDoc {
-  _id: string;              // "stconn-<uuid>"
+export type StorageConnectionKind = 's3' | 'tams';
+
+/** Fields shared by every storage-connection kind (OL-82, `docs/specs/tams-storage-output.md` §4.1). */
+interface StorageConnectionBase {
+  _id: string;              // "stconn-<uuid>" (same id scheme for both kinds)
   _rev?: string;
   type: 'storage-connection';
   name: string;
+  createdAt: string;        // ISO 8601
+  updatedAt: string;        // ISO 8601
+}
+
+/** An S3-compatible object store. `kind` is absent on every document written before OL-82 = 's3'. */
+export interface S3StorageConnectionDoc extends StorageConnectionBase {
+  kind?: 's3';
   endpoint: string;         // host[:port], scheme stripped (as MinioTarget.endpoint)
   useSsl: boolean;
   region: string;
@@ -724,6 +838,74 @@ export interface StorageConnectionDoc {
   secretKeyEnc: string;     // "encv1:<base64url(iv|tag|ciphertext)>" — NEVER plaintext, NEVER returned
   defaultBucket?: string;
   role: StorageConnectionRole;
+}
+
+/**
+ * A TAMS gateway (OL-82 ticket 1; the fields of the removed OL-81 TAMS connection document).
+ * `kind` is immutable after create. `tokenEnc` is a credential: `encv1:`
+ * ciphertext under the storage-connection key source
+ * (`src/lib/storage-connection-crypto.ts`), NEVER plaintext, NEVER returned (the
+ * view exposes only `tokenSet`), redacted in logs (`tokenEnc`).
+ */
+export interface TamsStorageConnectionDoc extends StorageConnectionBase {
+  kind: 'tams';
+  gatewayUrl: string;        // normalised, no trailing slash
+  authMode: 'osc' | 'static';
+  /**
+   * Legacy (before OL-84): true when `authMode` was given explicitly. No longer
+   * written; documents that still carry it load as before and it is ignored —
+   * `authMode` always follows the gateway host.
+   */
+  modeOverridden?: boolean;
+  oscServiceId?: string;     // osc only; default 'eyevinn-tams-gateway'
+  tokenEnc?: string;         // static only; "encv1:…", NEVER plaintext, NEVER returned
+}
+
+export type StorageConnectionDoc = S3StorageConnectionDoc | TamsStorageConnectionDoc;
+
+/** The only way code decides a connection's kind (absent = `s3`). */
+export function storageKind(doc: Pick<StorageConnectionDoc, 'kind'>): StorageConnectionKind {
+  return doc.kind === 'tams' ? 'tams' : 's3';
+}
+
+/** Type guard over {@link storageKind}. */
+export function isTamsStorageConnection(doc: StorageConnectionDoc): doc is TamsStorageConnectionDoc {
+  return storageKind(doc) === 'tams';
+}
+
+/** Type guard over {@link storageKind}. */
+export function isS3StorageConnection(doc: StorageConnectionDoc): doc is S3StorageConnectionDoc {
+  return storageKind(doc) === 's3';
+}
+
+// --------------- Intercom connection (issue #617, OL-47) ---------------
+
+/**
+ * The instance's intercom-manager connection, set at runtime through
+ * `/api/v1/intercom-connection` (issue #617, OL-47,
+ * `docs/specs/intercom-connection.md`, ADR-013). A singleton: one document
+ * under the fixed id `intercom-connection`. When present it wins over the
+ * `INTERCOM_MANAGER_*` env vars.
+ *
+ * Secrets are `encv1:` AES-256-GCM ciphertext in the shared credential-
+ * encryption key family (ADR-009 D1, ADR-013; `src/lib/intercom-connection.ts`),
+ * NEVER plaintext, NEVER returned by the API (only `tokenSet` / `whipKeySet`)
+ * and redacted in logs (`tokenEnc` / `whipKeyEnc`, `src/lib/log-redact.ts`).
+ */
+export interface IntercomConnectionDoc {
+  _id: string;              // always "intercom-connection"
+  _rev?: string;
+  type: 'intercom-connection';
+  /** Normalised manager base URL, always ending in `/api/v1`, no trailing slash. */
+  url: string;
+  /** `osc`: the instance OSC PAT is exchanged for a SAT; `direct`: `tokenEnc` is the Bearer. */
+  mode: 'osc' | 'direct';
+  /** True when `mode` was set explicitly rather than inferred from the host. */
+  modeOverridden: boolean;
+  /** Manager API key (direct mode only) — "encv1:…", NEVER plaintext, NEVER returned. */
+  tokenEnc?: string;
+  /** Manager WHIP/WHEP key (direct mode only, optional) — "encv1:…", NEVER plaintext, NEVER returned. */
+  whipKeyEnc?: string;
   createdAt: string;        // ISO 8601
   updatedAt: string;        // ISO 8601
 }
@@ -830,6 +1012,16 @@ export interface ProductionSourceAssignment {
    */
   returnFeed?: { synced: 'program' | 'program-minus'; lowLatency?: boolean };
   /**
+   * Opt-in commentator preview (`docs/specs/guest-calling-intercom.md`
+   * §"Commentator preview"). When true, activation adds a WHEP output fed
+   * straight from this source's input block — video plus the source's own
+   * audio, BEFORE its time_offset blocks and outside the mixer — so a remote
+   * commentator can watch the source undelayed while the operator offsets it
+   * to sync commentary and picture. Costs one extra encode per marked source.
+   * Honoured for SRT, EFP and clip sources only; absent = no preview.
+   */
+  commentatorPreview?: boolean;
+  /**
    * Record this input to its own files (OL-32, `docs/specs/iso-input-recording.md`
    * §2.1). Absent = `off`; stored only when `transcode`. Read at activation, so
    * a change applies from the next activation.
@@ -909,6 +1101,12 @@ export type ActivationWarning =
   | { type: 'input-recording-capped'; mixerInputs: string[]; message: string }
   /** An input asked to record a source whose type cannot be recorded. */
   | { type: 'input-recording-unsupported-source'; mixerInput: string; sourceId: string; message: string }
+  /**
+   * An assignment points at a source doc that no longer exists (deleted while
+   * assigned, issue #633). The slot is left out of the flow entirely: no input
+   * block, no mixer pad, no multiview tile, no `mixerInputMap` entry.
+   */
+  | { type: 'source-missing'; mixerInput: string; sourceId: string; message: string }
   | {
       type: 'audio-stream-not-applied';
       /** SourceDoc._id */
@@ -922,7 +1120,63 @@ export type ActivationWarning =
       reason: AudioStreamNotAppliedReason;
       /** Human text (1-based stream numbers), also used for the WS ERROR toast. */
       message: string;
-    };
+    }
+  /**
+   * TAMS capture was asked for but is not built for this broadcast
+   * (OL-81, `docs/specs/tams-capture.md` §4.4). The program is on air without it.
+   */
+  | { type: 'tams-capture-unavailable'; reason: TamsCaptureUnavailableReason; message: string }
+  /**
+   * Sources chosen in the `tams` assignment's `feeds` that were left out
+   * (OL-82 spec §5.2). `mixerInputs` are the pads concerned.
+   */
+  | { type: 'tams-capture-skipped'; reason: 'capped' | 'not-in-flow'; sourceIds: string[]; mixerInputs: string[]; message: string };
+
+/** Why TAMS capture is not built for a broadcast (`tams-capture-unavailable`, spec §4.4). */
+export type TamsCaptureUnavailableReason =
+  | 'strom-capability-missing'
+  | 'connection-missing'
+  | 'connection-invalid'
+  | 'credential-unavailable'
+  | 'strom-refused';
+
+// --------------- TAMS capture (OL-81) ---------------
+
+/** TAMS container of a capture (`builtin.tams_output` `container`). */
+export type TamsContainer = 'mpegts' | 'mp4';
+
+/**
+ * `ProductionDoc.tamsCaptureRun` — what this activation built (spec §5.1). Set
+ * on activate, cleared on deactivate. `flows[].blockId` is internal and
+ * stripped from every production response (`toProductionView`).
+ */
+export interface TamsCaptureRun {
+  /**
+   * The `tams` output this run writes for (OL-82 spec §3.4, §5.1). Absent only
+   * on a run built by an OL-81 image before the upgrade.
+   */
+  outputId?: string;
+  /** The `kind: 'tams'` storage connection (`stconn-…`) the run writes to. */
+  connectionId: string;
+  segmentMs: number;
+  credential: 'n/a' | 'pushed' | 'pending';
+  flows: Array<{
+    role: 'pgm' | 'iso';
+    sourceId: string | null;
+    mixerInput: string | null;
+    tamsKey: string;
+    label: string;
+    /** Internal, stripped from responses. */
+    blockId: string;
+  }>;
+}
+
+/** `ProductionDoc.tamsCredentialKeys` entry — a Strom PAT key this production owns (internal, stripped). */
+export interface TamsCredentialKey {
+  stromFlowId: string;
+  /** null while the flow runs. */
+  retireAt: string | null;
+}
 
 export interface ProductionDoc {
   _id: string;
@@ -947,17 +1201,22 @@ export interface ProductionDoc {
   pipConfigs?: PipConfig[];
   /** ID of the running Strom flow (set on activate, cleared on deactivate) */
   stromFlowId?: string;
-  /** ID of the recorder block (builtin.liverecorder or builtin.recorder) — set on activate when a 'recording' output is assigned, cleared on deactivate */
+  /**
+   * ID of the program recorder block (builtin.liverecorder or builtin.recorder)
+   * — set on activate when a 'recording' output is assigned and records
+   * program (absent with `feeds.program: false`, OL-86), cleared on deactivate.
+   */
   recorderBlockId?: string;
   /**
-   * Which block {@link recorderBlockId} is (OL-32a, ADR-011): `liverecorder`
-   * or `recorder`. Set with it on activate, cleared on deactivate. Absent on a
-   * production activated before OL-32a = `recorder`.
+   * Which recorder the activation uses (OL-32a, ADR-011): `liverecorder` or
+   * `recorder`. Set on activate when anything records (program and/or inputs,
+   * OL-86), cleared on deactivate. Absent on a production activated before
+   * OL-32a = `recorder`.
    */
   recorderType?: RecorderType;
   /**
-   * Upload target of the running recording, snapshotted at activation next to
-   * {@link recorderBlockId} (issue #534). Deactivate uploads to this target
+   * Upload target of the running recording (program and/or inputs),
+   * snapshotted at activation when anything records (issue #534, OL-86). Deactivate uploads to this target
    * instead of re-reading the production's current output assignments, so
    * removing or re-pointing the recording output on a live production cannot
    * change where the running recording goes or drop its upload. Cleared on
@@ -1055,6 +1314,15 @@ export interface ProductionDoc {
   /** Per-guest return WHEP output URLs — set when flow reaches 'playing', cleared on deactivate */
   returnWhepUrls?: Array<{ mixerInput: string; url: string; endpointId: string }>;
   /**
+   * Commentator preview WHEP output URLs (internal Strom URLs), one per source
+   * assignment with `commentatorPreview: true` — set when flow reaches
+   * 'playing', cleared on deactivate. The preview REST routes derive the
+   * server-scoped Strom target from these (never `/whep-proxy?target=`).
+   * `sourceId` is the source the output was built for: an input re-assigned
+   * to another source while active is not served the old source's tap.
+   */
+  previewWhepUrls?: Array<{ mixerInput: string; sourceId?: string; url: string; endpointId: string }>;
+  /**
    * Per-guest audio-only fast return URLs (`returnFeed.lowLatency`), in the
    * production's conversation flow — set when the flow reaches 'playing',
    * cleared on deactivate. Absent when the conversation flow did not start.
@@ -1071,7 +1339,19 @@ export interface ProductionDoc {
    * declared here only so the data model is stable.
    */
   intercomProductionId?: string;
-  /** Warnings accumulated when a referenced source/graphic/output was deleted while production was inactive */
+  /**
+   * Origin (`scheme://host[:port]`) of the intercom manager that
+   * `intercomProductionId` was created on (issue #617, OL-47,
+   * `docs/specs/intercom-connection.md` §5). The intercom connection is a
+   * runtime setting, so it can be repointed at another manager while a
+   * production holds an id from the old one: provisioning only reuses the id,
+   * and deactivate only tears it down, when this matches the connection in
+   * effect. Absent on docs written before #617 — those ids were created on the
+   * env-configured manager (`INTERCOM_MANAGER_URL`). Set and cleared together
+   * with `intercomProductionId`.
+   */
+  intercomManagerOrigin?: string;
+  /** Warnings accumulated when a referenced source/graphic/output was deleted while production was not on air (`inactive` or `ended`) */
   deletionWarnings?: Array<{ type: 'source' | 'graphic' | 'output'; name: string }>;
   /**
    * Problems found while going on air that did not stop activation, such as a
@@ -1116,6 +1396,10 @@ export interface ProductionDoc {
    * Pruned to `GPU_USAGE_RETENTION_HOURS` on settle. See {@link activatedAt}.
    */
   gpuHours?: Record<string, number>;
+  /** What this activation built for TAMS capture (spec §5.1). INTERNAL parts stripped from responses. */
+  tamsCaptureRun?: TamsCaptureRun;
+  /** Strom PAT keys this production owns (spec §5.1, §6). INTERNAL: never returned. */
+  tamsCredentialKeys?: TamsCredentialKey[];
   createdAt: string;
   updatedAt: string;
 }

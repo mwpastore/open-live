@@ -5,12 +5,18 @@ import { getDb, getOutputsDb, getRecordingsDb, getSourcesDb } from '../db/index.
 import { isDocNotFoundError } from '../lib/db-errors.js';
 import { VIRTUAL_SOURCES } from '../lib/audio-channels.js';
 import { sweepGuestsOnProductionEnd } from '../services/guest-sweep.js';
-import type { ProductionDoc, ProductionSourceAssignment, ProductionGraphicAssignment, ProductionOutputAssignment, OutputDoc, RecordingDoc, ActiveRecording, RecordingUploadSummary, RecorderType, ActiveInputRecording } from '../db/types.js';
+import { MULTI_FEED_OUTPUT_TYPES, PROGRAM_FLAG_OUTPUT_TYPES } from '../db/types.js';
+import type { ProductionDoc, ProductionStatus, ProductionSourceAssignment, ProductionGraphicAssignment, ProductionOutputAssignment, OutputDoc, RecordingDoc, ActiveRecording, RecordingUploadSummary, RecorderType, ActiveInputRecording, TamsCaptureRun } from '../db/types.js';
+import { publicTamsCaptureRun, tamsCaptureStatus, type TamsCaptureState } from '../lib/tams-capture.js';
 import { StromClient, StromClientError } from '../lib/strom.js';
 import { getStromToken } from '../lib/strom-token.js';
 import { stromBrowserBaseUrl } from '../lib/strom-public-url.js';
 import { activateStromFlow, deactivateStromFlow } from '../lib/flow-generator.js';
+import { deleteAllTamsKeys, discardTamsKey, retireActiveTamsKeys } from '../lib/tams-credentials.js';
+import { startTamsCaptureTracking, stopTamsCaptureTracking, tamsRuntimeLookup } from '../services/tams-capture-state.js';
 import { expandToStoredPadIndex } from '../lib/mixer-input-map.js';
+import { FEEDS_SOURCE_ID_MAX, FEEDS_SOURCES_MAX, firstUnassignedFeedSource, isOutputFeeds, mergeFeeds, recordsProgram, storedProgramFeeds, withSourcesPruned } from '../lib/output-feeds.js';
+import { PREVIEW_STREAM_TYPES } from '../lib/commentator-preview.js';
 import { setTally, broadcast, getSubscriberCount, getWatcherCount } from '../services/tally.service.js';
 import { clearProductionPflState } from '../services/pfl-state.js';
 import { clearPipState, clearAudioState, clearFxState, clearClipStateForProduction, reinitConnectedControllers } from '../ws/controller.js';
@@ -20,7 +26,7 @@ import { config } from '../config.js';
 import { uploadRecordings, type MinioTarget } from '../lib/recording-uploader.js';
 import {
   MIXER_INPUT_RE, inputRecordingDir, isRecordableStreamType, publicInputRecordings, recordedAssignments,
-  recordingStateMessage, storedPadIndex,
+  activationRecords, recordingStateMessage, storedPadIndex,
 } from '../lib/input-recording.js';
 import { inputRecordingFields } from '../lib/input-recording-metadata.js';
 import { parsePartName, resolvePartTimings } from '../lib/recording-parts.js';
@@ -28,7 +34,12 @@ import { upsertRecordingDoc } from '../lib/recording-registry.js';
 import { resolveRecordingUploadTarget } from '../lib/recording-upload-target.js';
 import { startLiveRecordingUpload, stopLiveRecordingUpload, type LiveRecordingSession } from '../services/live-recording-upload.js';
 import { holdRecorderEvents, type RecorderEventsHold } from '../services/strom-recorder-events.js';
-import { isIntercomEnabled, teardownIntercomProduction } from '../lib/intercom-manager.js';
+import {
+  IntercomManagerError,
+  sweepTalkbackSessions,
+  teardownIntercomProduction,
+} from '../lib/intercom-manager.js';
+import { activeIntercomConnection, intercomRecordMatches } from '../lib/intercom-connection.js';
 import { getIdleSince, getIdleExpiresAt, notifyProductionActivated, notifyProductionDeactivated } from '../services/idle-watchdog.js';
 import { buildProductionStatusEvent, deriveOutputSnapshot, stoppedStatus, type OutputStatusEntry } from '../lib/production-health.js';
 import { settleOnStop, preserveGpuUsageOnDelete } from '../services/gpu-usage.js';
@@ -43,6 +54,14 @@ const FLOW_POLL_TIMEOUT_MS = 30_000;
 /** Longest an activation waits for the recorder-event socket before `flows.start` (spec §6). */
 const RECORDER_EVENTS_READY_MS = 2000;
 const MAX_DB_WRITE_RETRIES = 3;
+
+/**
+ * Production statuses that are not on air. Deleting a source/graphic/output a
+ * production in one of these uses removes the reference and records a
+ * `deletionWarnings` entry; `active`/`activating` refuse the delete instead.
+ * `ended` is a deactivated production and is just as idle as `inactive` (#633).
+ */
+export const IDLE_PRODUCTION_STATUSES: readonly ProductionStatus[] = ['inactive', 'ended'];
 
 // ---------------------------------------------------------------------------
 // AbortController map — keyed by production ID, allows deactivate to cancel
@@ -153,27 +172,49 @@ function isConflict(err: unknown): boolean {
 /**
  * Write a partial update to ProductionDoc with retry-on-409.
  * Re-reads the document before each retry to get the latest _rev.
+ *
+ * The patch is spread over the fresh doc as-is, so it must not be derived from
+ * an earlier read of a field another writer may change concurrently (a filtered
+ * `sources` array, an appended `deletionWarnings` list): use
+ * `mutateProductionDoc` for those, which re-derives the change on every attempt.
  */
 export async function updateProductionDoc(
   productionId: string,
   patch: Partial<ProductionDoc>,
 ): Promise<void> {
+  await mutateProductionDoc(productionId, (doc) => ({ ...doc, ...patch }));
+}
+
+/**
+ * Read-modify-write a ProductionDoc with retry-on-409, applying `mutate` to the
+ * FRESHLY read doc on every attempt (issue #633). Two overlapping writers that
+ * each filter/append an array field both land, instead of the later one
+ * re-writing the array from its stale snapshot and undoing the earlier one.
+ * `mutate` returns the doc to insert (`updatedAt` is stamped here), or `null`
+ * when there is nothing to change, in which case no write is made.
+ */
+export async function mutateProductionDoc(
+  productionId: string,
+  mutate: (doc: ProductionDoc) => ProductionDoc | null,
+): Promise<{ doc: ProductionDoc; rev: string } | null> {
   for (let attempt = 0; attempt < MAX_DB_WRITE_RETRIES; attempt++) {
     try {
       const doc = await getDb().get(productionId);
+      const next = mutate(doc);
+      if (next === null) return null;
       const updated: ProductionDoc = {
-        ...doc,
-        ...patch,
+        ...next,
         updatedAt: new Date().toISOString(),
       };
-      await getDb().insert(updated);
-      return;
+      const response = await getDb().insert(updated);
+      return { doc: updated, rev: response?.rev };
     } catch (err) {
       // CouchDB 409 = revision conflict — retry after re-read
       if (isConflict(err) && attempt < MAX_DB_WRITE_RETRIES - 1) continue;
       throw err;
     }
   }
+  return null;
 }
 
 /**
@@ -185,13 +226,22 @@ export async function updateProductionDoc(
  * same `...doc` over-spread hazard called out in repo-patterns.md §"toApi()
  * spreads the whole doc". Callers add their own derived fields after.
  */
-export function toProductionView<T extends ProductionDoc>(doc: T): Omit<T, 'activatedAt' | 'gpuHours'> {
-  const { activatedAt: _activatedAt, gpuHours: _gpuHours, ...rest } = doc;
+export function toProductionView<T extends ProductionDoc>(
+  doc: T,
+): Omit<T, 'activatedAt' | 'gpuHours' | 'tamsCredentialKeys'> & { tamsCaptureState: TamsCaptureState } {
+  const { activatedAt: _activatedAt, gpuHours: _gpuHours, tamsCredentialKeys: _tamsCredentialKeys, ...rest } = doc;
+  // TAMS capture (OL-81, spec tams-capture.md §3.4): the state is derived, the
+  // Strom PAT keys are internal (stripped above) and so is each run flow's block id.
+  const view = {
+    ...rest,
+    ...(rest.tamsCaptureRun ? { tamsCaptureRun: publicTamsCaptureRun(rest.tamsCaptureRun) as TamsCaptureRun } : {}),
+    tamsCaptureState: tamsCaptureStatus(doc, tamsRuntimeLookup).state,
+  };
   // Each input recorder's block id and Strom directory are internal (OL-32, spec §3.2).
-  if (rest.inputRecordings) {
-    return { ...rest, inputRecordings: publicInputRecordings(rest.inputRecordings) as ActiveInputRecording[] };
+  if (view.inputRecordings) {
+    return { ...view, inputRecordings: publicInputRecordings(view.inputRecordings) as ActiveInputRecording[] };
   }
-  return rest;
+  return view;
 }
 
 export interface DeactivateResult {
@@ -205,16 +255,24 @@ export interface DeactivateResult {
 const inFlightDeactivations = new Map<string, Promise<DeactivateResult>>();
 
 /**
+ * Which stop path is ending the production: an explicit Deactivate, or the
+ * idle watchdog (issue #625). Only the recorded `endedReason` and the
+ * `autoDeactivated` flag differ; the cleared live-session fields are the same.
+ */
+export type StopTrigger = 'deactivated' | 'idle';
+
+/**
  * `doc` with every live-session field cleared. Unless `stopped` carries the
  * status another stop path already recorded, the transition rule (spec §1)
  * applies: a production that was `active` (reached a live broadcast) becomes
- * `ended`; one that never reached `active` (still `activating`) becomes
- * `inactive`.
+ * `ended` (with `trigger` as its `endedReason`); one that never reached
+ * `active` (still `activating`) becomes `inactive`.
  */
 function deactivatedDoc(
   doc: ProductionDoc,
   stopped?: Pick<ProductionDoc, 'status' | 'endedReason'>,
   lastRecordingUpload?: RecordingUploadSummary,
+  trigger: StopTrigger = 'deactivated',
 ): ProductionDoc {
   const status = stopped?.status ?? stoppedStatus(doc.status);
   // Settle shared-GPU usage up to now (including the final partial hour) and
@@ -224,7 +282,10 @@ function deactivatedDoc(
   return {
     ...doc,
     status,
-    endedReason: stopped ? stopped.endedReason : status === 'ended' ? 'deactivated' : undefined,
+    endedReason: stopped ? stopped.endedReason : status === 'ended' ? trigger : undefined,
+    // Only this run's own idle stop marks the production auto-deactivated; when
+    // another stop path got there first its record is kept as it is.
+    autoDeactivated: !stopped && trigger === 'idle' ? true : doc.autoDeactivated,
     activatedAt: undefined,
     ...(settledGpuHours ? { gpuHours: settledGpuHours } : {}),
     stromFlowId: undefined,
@@ -248,12 +309,65 @@ function deactivatedDoc(
     whepOutputUrls: undefined,
     returnBuses: undefined,
     returnWhepUrls: undefined,
+    previewWhepUrls: undefined,
     fastWhepUrls: undefined,
     fastFeedRouter: undefined,
     intercomProductionId: undefined,
+    intercomManagerOrigin: undefined,
+    // TAMS capture (OL-81 #648, spec tams-capture.md §4.6 "Deactivate"): the
+    // run is over, and every active Strom PAT key is retired (kept on Strom
+    // for TAMS_PAT_RETAIN_S so parked segments drain; the sweep deletes it).
+    tamsCaptureRun: undefined,
+    tamsCredentialKeys: retireActiveTamsKeys(doc.tamsCredentialKeys),
     tally: { pgm: null, pvw: null },
     updatedAt: new Date().toISOString(),
   };
+}
+
+/**
+ * Tear down the Open Intercom talkback grouping (all its lines) with the
+ * production lifecycle (issue #302). Shared by the explicit deactivate and the
+ * idle watchdog (issue #625). Best-effort and never throws: a failed teardown
+ * must not block the stop, mirroring the Strom/recording teardown contract.
+ *
+ * First every WHIP/WHEP participant session on its lines is ended — guest and
+ * Studio crew talkback alike (guest-talkback spec §6, issue #600):
+ * intercom-manager v4.1.0 refuses `DELETE /production/:p` with 409 while any
+ * session is active. A 409 left after the sweep is logged and the manager's
+ * reaper takes over.
+ *
+ * Repointing safety (issue #617): only the manager the grouping was created on
+ * is called; if that manager is no longer the connection in effect (repointed
+ * or cleared), teardown is skipped with a log and the stop still completes.
+ */
+export async function teardownIntercomForProduction(doc: ProductionDoc, log: FastifyBaseLogger): Promise<void> {
+  const intercomProductionId = doc.intercomProductionId;
+  if (!intercomProductionId) return;
+  try {
+    const intercomConn = await activeIntercomConnection();
+    if (!(intercomConn && intercomRecordMatches(doc.intercomManagerOrigin, intercomConn))) {
+      log.info(
+        { productionId: doc._id, intercomProductionId },
+        'intercom teardown skipped: the manager this grouping was created on is no longer configured',
+      );
+      return;
+    }
+    await sweepTalkbackSessions(intercomProductionId, log, intercomConn);
+    await teardownIntercomProduction(intercomProductionId, intercomConn);
+    log.info({ productionId: doc._id, intercomProductionId }, 'intercom production deleted');
+  } catch (err) {
+    const status = err instanceof IntercomManagerError ? err.status : undefined;
+    if (status === 404) {
+      log.info({ productionId: doc._id, intercomProductionId }, 'intercom production already gone');
+    } else if (status === 409) {
+      log.warn(
+        { productionId: doc._id, intercomProductionId, status },
+        'intercom teardown refused (409: a talkback session is still active) — the manager reaper takes over; continuing deactivation',
+      );
+    } else {
+      log.warn({ err, productionId: doc._id }, 'intercom teardown failed — continuing deactivation');
+    }
+  }
 }
 
 /**
@@ -268,13 +382,17 @@ function deactivatedDoc(
  *    refs it left behind are cleared.
  * Anything else (a new activation, a guest's new intercom grouping) rethrows
  * the conflict rather than dropping a resource this run did not tear down.
+ *
+ * Shared by the explicit deactivate and the idle watchdog (issue #625), so both
+ * stop paths clear the same fields under the same conflict rules.
  */
-async function writeDeactivatedDoc(
+export async function writeDeactivatedDoc(
   doc: ProductionDoc,
   log: FastifyBaseLogger,
   lastRecordingUpload?: RecordingUploadSummary,
+  trigger: StopTrigger = 'deactivated',
 ): Promise<{ doc: ProductionDoc; rev: string }> {
-  let updated = deactivatedDoc(doc, undefined, lastRecordingUpload);
+  let updated = deactivatedDoc(doc, undefined, lastRecordingUpload, trigger);
   for (let attempt = 0; ; attempt++) {
     try {
       const response = await getDb().insert(updated);
@@ -284,13 +402,15 @@ async function writeDeactivatedDoc(
       const current = await getDb().get(doc._id);
       const tornDown =
         (current.stromFlowId === undefined || current.stromFlowId === doc.stromFlowId) &&
-        (current.intercomProductionId === undefined || current.intercomProductionId === doc.intercomProductionId);
+        (current.intercomProductionId === undefined ||
+          (current.intercomProductionId === doc.intercomProductionId &&
+            current.intercomManagerOrigin === doc.intercomManagerOrigin));
       if (!tornDown) throw err;
       if (current.status === doc.status && current.stromFlowId === doc.stromFlowId) {
-        updated = deactivatedDoc(current, undefined, lastRecordingUpload);
+        updated = deactivatedDoc(current, undefined, lastRecordingUpload, trigger);
       } else if ((current.status === 'inactive' || current.status === 'ended') && !current.stromFlowId) {
         log.info({ productionId: doc._id, status: current.status }, 'Production already stopped by another writer — keeping its status');
-        updated = deactivatedDoc(current, current, lastRecordingUpload);
+        updated = deactivatedDoc(current, current, lastRecordingUpload, trigger);
       } else {
         throw err;
       }
@@ -333,7 +453,8 @@ async function firstRecordingOutput(
 async function uploadProductionRecording(
   doc: ProductionDoc,
   stromFlowId: string,
-  recorderBlockId: string,
+  /** The program recorder; undefined when the activation recorded only inputs (OL-86). */
+  recorderBlockId: string | undefined,
   recorderType: RecorderType,
   strom: StromClient,
   stromToken: string | undefined,
@@ -394,7 +515,7 @@ async function uploadProductionRecording(
   // builtin.recorder only: close the open part so it is uploaded too. On the
   // Live Recorder path the caller has already stopped the flow, which
   // finalises every open file, so there is nothing to split (spec §5.4).
-  if (recorderType === 'recorder') {
+  if (recorderType === 'recorder' && recorderBlockId) {
     await strom.recorder.splitNow(stromFlowId, recorderBlockId).catch(() => undefined);
   }
 
@@ -475,6 +596,41 @@ async function uploadProductionRecording(
     ...(reason ? { reason } : {}),
     ...(message ? { message } : {}),
   });
+}
+
+/**
+ * Uploads the recording of the activation `doc` describes, before its Strom
+ * flow is torn down (issue #41, #534). Shared by the explicit deactivate and
+ * the idle auto-deactivate (issue #596), so both stop paths upload the same
+ * way. Returns undefined when the activation ran no recorder: neither a
+ * program recorder nor an input recorder (OL-86: inputs may record without
+ * program). Never throws.
+ *
+ * On the Live Recorder path the flow is stopped first: that finalises every
+ * open file, so there is nothing to split (spec §5.4), and the caller's
+ * `deactivateStromFlow` stop that follows is a no-op. Callers must not write
+ * the production doc before this returns (the #366 `_rev` guard).
+ */
+export async function uploadRecordingBeforeTeardown(
+  doc: ProductionDoc,
+  strom: StromClient,
+  stromToken: string | undefined,
+  log: FastifyBaseLogger,
+  liveSession?: LiveRecordingSession,
+): Promise<RecordingUploadSummary | undefined> {
+  if (!doc.stromFlowId || !activationRecords(doc)) return undefined;
+  // Absent on a production activated before OL-32a: that one runs builtin.recorder.
+  const recorderType: RecorderType = doc.recorderType ?? 'recorder';
+  if (recorderType === 'liverecorder') {
+    try {
+      await strom.flows.stop(doc.stromFlowId);
+    } catch (err) {
+      log.warn({ err, productionId: doc._id }, 'Strom flow stop before the recording upload failed — uploading what is on Strom');
+    }
+  }
+  return uploadProductionRecording(
+    doc, doc.stromFlowId, doc.recorderBlockId, recorderType, strom, stromToken, log, liveSession,
+  );
 }
 
 /**
@@ -669,6 +825,18 @@ async function runActivationFlow(
   // Keeps the recorder-event socket open from before flows.start until the
   // live sessions subscribe (spec §6): released in `finally` on every path.
   let recorderEventsHold: RecorderEventsHold | undefined;
+  // The Strom PAT key this run pushed for TAMS capture (OL-81 #647), if any.
+  // Every path below that deletes the flow before it goes live also discards
+  // the key (DELETE on Strom, else retireAt = now for the sweep; security
+  // consult req. 7). A normal deactivate retires it instead (spec §4.6, #648).
+  let tamsCredentialKey: string | undefined;
+  const discardDyingFlowTamsKey = async (strom: StromClient): Promise<void> => {
+    if (stromFlowId) stopTamsCaptureTracking(productionId, stromFlowId);
+    if (!tamsCredentialKey) return;
+    const key = tamsCredentialKey;
+    tamsCredentialKey = undefined;
+    await discardTamsKey(strom, productionId, key);
+  };
 
   // Force-stop the meter and clip relays bound to this run's (dying) flow,
   // mirroring deactivate (issue #435). A controller connecting while status is
@@ -713,7 +881,9 @@ async function runActivationFlow(
     // for the sessions to replay with their receipt times (spec §6, AC 3).
     // Best effort: if the socket is not up in time, part 0 falls back to the
     // later rules as before.
-    if (outputDocs.some((o) => o.outputType === 'recording')) {
+    // TAMS capture's events (OL-81 #648, spec tams-capture.md §4.6
+    // step 4) come over the same socket from the first segment on.
+    if (outputDocs.some((o) => o.outputType === 'recording' || o.outputType === 'tams')) {
       recorderEventsHold = holdRecorderEvents();
       await recorderEventsHold.ready(RECORDER_EVENTS_READY_MS);
     }
@@ -723,8 +893,9 @@ async function runActivationFlow(
     // When the recorder block (if any) starts recording — the flow is created
     // and started by the call below.
     const activationStartedAt = new Date().toISOString();
-    const activation = await activateStromFlow(doc, strom, config.stromUrl, outputDocs.length > 0 ? outputDocs : undefined);
+    const activation = await activateStromFlow(doc, strom, config.stromUrl, outputDocs.length > 0 ? outputDocs : undefined, { signal });
     stromFlowId = activation.flowId;
+    tamsCredentialKey = activation.tamsCredentialKey;
     mixerBlockId = activation.mixerBlockId ?? undefined;
     audioMixerBlockId = activation.audioMixerBlockId ?? undefined;
     loudnessMainBlockId = activation.loudnessMainBlockId ?? undefined;
@@ -737,18 +908,21 @@ async function runActivationFlow(
     if (signal.aborted) {
       forceStopRelaysForDyingFlow();
       await deactivateStromFlow(stromFlowId, strom).catch(() => undefined);
+      await discardDyingFlowTamsKey(strom);
       return;
     }
-    // Snapshot the recording's upload target with the recorder block (issue
+    // Snapshot the recording's upload target when anything records (issue
     // #534): deactivate uploads to this, not to whatever the assignments say by
-    // then. Written as undefined when there is no recorder so a stale snapshot
-    // from an earlier activation never leaks into this one.
+    // then. Program and input recorders are independent (OL-86, spec Q1): a
+    // recording output with program off still records the inputs chosen with
+    // `record`, to the same target. Written as undefined when nothing records
+    // so a stale snapshot from an earlier activation never leaks into this one.
     const recordingOutput = activation.recorderOutputId
       ? outputDocs.find((o) => o._id === activation.recorderOutputId)
       : undefined;
-    // Input recorders only exist beside a program recorder (spec Q1).
-    const inputRecordings = activation.recorderBlockId ? activation.inputRecorders ?? [] : [];
-    const recording: ActiveRecording | undefined = activation.recorderBlockId && recordingOutput
+    const inputRecordings = activation.inputRecorders ?? [];
+    const records = activation.recorderBlockId !== undefined || inputRecordings.length > 0;
+    const recording: ActiveRecording | undefined = records && recordingOutput
       ? {
           outputId: recordingOutput._id,
           ...(recordingOutput.connectionId ? { connectionId: recordingOutput.connectionId } : {}),
@@ -762,9 +936,11 @@ async function runActivationFlow(
       ...(audioMixerBlockId !== undefined && { audioMixerBlockId }),
       ...(loudnessMainBlockId !== undefined && { loudnessMainBlockId }),
       // Always written, as undefined without a recorder, so a stale value from
-      // an earlier activation never leaks into this one.
+      // an earlier activation never leaks into this one. `recorderBlockId` is
+      // the program recorder only; `recorderType` is set whenever anything
+      // records (program and/or inputs, OL-86).
       recorderBlockId: activation.recorderBlockId,
-      recorderType: activation.recorderBlockId !== undefined ? activation.recorderType ?? 'recorder' : undefined,
+      recorderType: records ? activation.recorderType ?? 'recorder' : undefined,
       // The inputs recorded to their own files (OL-32); undefined when none, so
       // a stale list from an earlier activation never leaks into this one.
       inputRecordings: inputRecordings.length > 0 ? inputRecordings : undefined,
@@ -774,8 +950,18 @@ async function runActivationFlow(
       ...(activation.returnBuses.length > 0 && { returnBuses: activation.returnBuses }),
       ...(Object.keys(activation.mixerInputMap).length > 0 && { mixerInputMap: activation.mixerInputMap }),
       ...(activation.warnings.length > 0 && { activationWarnings: activation.warnings }),
+      // What TAMS capture this activation built (spec §4.6 step 3), in the
+      // same write as the other block-id maps. Always written, as undefined
+      // when nothing was built, so a stale run never leaks into this one.
+      tamsCaptureRun: activation.tamsCaptureRun,
     });
     for (const w of activation.warnings) log.warn({ productionId, warning: w.type }, w.message);
+    // Spec §4.6 step 4: listen for this flow's TAMS events, with the ones
+    // received since flows.start replayed. Checked and started in the same
+    // tick, so a deactivate that aborts this run either stops it or prevents it.
+    if (activation.tamsCaptureRun && activation.tamsCaptureRun.flows.length > 0 && !signal.aborted) {
+      startTamsCaptureTracking(productionId, stromFlowId);
+    }
 
     // Step 3: Poll until flow reaches 'playing' or we time out
     const deadline = Date.now() + FLOW_POLL_TIMEOUT_MS;
@@ -784,6 +970,7 @@ async function runActivationFlow(
       if (signal.aborted) {
         forceStopRelaysForDyingFlow();
         await deactivateStromFlow(stromFlowId, strom).catch(() => undefined);
+        await discardDyingFlowTamsKey(strom);
         return;
       }
 
@@ -844,6 +1031,7 @@ async function runActivationFlow(
           if (signal.aborted) {
             forceStopRelaysForDyingFlow();
             await deactivateStromFlow(stromFlowId, strom).catch(() => {});
+            await discardDyingFlowTamsKey(strom);
             return;
           }
           if (resp?.endpoint) whepEndpoint = `${stromBrowserBaseUrl()}${resp.endpoint}`;
@@ -852,6 +1040,7 @@ async function runActivationFlow(
         if (signal.aborted) {
           forceStopRelaysForDyingFlow();
           await deactivateStromFlow(stromFlowId, strom).catch(() => {});
+          await discardDyingFlowTamsKey(strom);
           return;
         }
 
@@ -914,6 +1103,17 @@ async function runActivationFlow(
           endpointId,
         }));
 
+        // Commentator preview WHEP endpoints — same shape and server-side-only
+        // use as returnWhepUrls (the preview routes derive the Strom target from
+        // these). Written unconditionally so a source unmarked since the last
+        // activation never keeps a stale preview URL.
+        const previewWhepUrls = (activation.previewWhepEntries ?? []).map(({ mixerInput, sourceId, endpointId }) => ({
+          mixerInput,
+          sourceId,
+          url: `${config.stromUrl}/whep/${endpointId}`,
+          endpointId,
+        }));
+
         await updateProductionDoc(productionId, {
           status: 'active',
           // Shared-GPU accrual start (issue #500): the flow has reached 'playing',
@@ -927,6 +1127,7 @@ async function runActivationFlow(
           srtOutputUri: undefined,
           whepOutputUrls: whepOutputUrls && whepOutputUrls.length > 0 ? whepOutputUrls : undefined,
           ...(returnWhepUrls && returnWhepUrls.length > 0 && { returnWhepUrls }),
+          previewWhepUrls: previewWhepUrls.length > 0 ? previewWhepUrls : undefined,
           // Always written: an earlier run's fast feed must not outlive a run without one.
           fastWhepUrls: fastWhepUrls.length > 0 ? fastWhepUrls : undefined,
           fastFeedRouter: activation.fastFeedRouter,
@@ -943,11 +1144,11 @@ async function runActivationFlow(
         // Upload closed recording parts while live (issue #556). Checked and
         // started in the same tick, so a deactivate that aborts this run either
         // stops it or prevents it.
-        if (activation.recorderBlockId && !signal.aborted) {
+        if (records && !signal.aborted) {
           startLiveRecordingUpload({
             _id: productionId,
             stromFlowId,
-            recorderBlockId: activation.recorderBlockId,
+            ...(activation.recorderBlockId ? { recorderBlockId: activation.recorderBlockId } : {}),
             recorderType: activation.recorderType ?? 'recorder',
             recording,
             ...(inputRecordings.length > 0 ? { inputRecordings } : {}),
@@ -990,7 +1191,13 @@ async function runActivationFlow(
     throw new Error(`Strom flow ${stromFlowId} did not reach 'playing' state within ${FLOW_POLL_TIMEOUT_MS}ms`);
   } catch (err) {
     if (signal.aborted) {
-      // Deactivate called during activation — cleanup already handled by deactivate handler
+      // Deactivate called during activation — cleanup already handled by deactivate handler,
+      // except this run's TAMS capture PAT key, which only this run knows about.
+      if (stromFlowId) stopTamsCaptureTracking(productionId, stromFlowId);
+      if (tamsCredentialKey) {
+        const stromToken = await getStromToken(config.stromToken).catch(() => undefined);
+        await discardDyingFlowTamsKey(new StromClient({ baseUrl: config.stromUrl, token: stromToken }));
+      }
       return;
     }
 
@@ -1003,12 +1210,14 @@ async function runActivationFlow(
     // activation never moves them.
     forceStopRelaysForDyingFlow();
     await stopLiveRecordingUpload(productionId);
+    if (stromFlowId) stopTamsCaptureTracking(productionId, stromFlowId);
 
     // Best-effort flow cleanup
     if (stromFlowId) {
       const stromToken = await getStromToken(config.stromToken).catch((err) => { log.error({ errMsg: err instanceof Error ? err.message : String(err) }, "SAT exchange failed — proceeding without auth"); return undefined; });
       const strom = new StromClient({ baseUrl: config.stromUrl, token: stromToken });
       await deactivateStromFlow(stromFlowId, strom).catch(() => undefined);
+      await discardDyingFlowTamsKey(strom);
     }
 
     // Settle any shared-GPU time accrued if the flow was briefly 'playing'
@@ -1033,6 +1242,7 @@ async function runActivationFlow(
       recorderType: undefined,
       recording: undefined,
       inputRecordings: undefined,
+      tamsCaptureRun: undefined,
     }).catch((resetErr) => {
       log.error({ resetErr, productionId }, 'Failed to reset production to inactive after activation failure');
     });
@@ -1150,8 +1360,23 @@ const SourceAssignmentInput = z.object({
   sourceId: z.string().min(1).max(128),
   mixerInput: mixerInputSchema,
   returnFeed: ReturnFeedInput,
+  /**
+   * Opt-in commentator preview (`docs/specs/guest-calling-intercom.md`
+   * §"Commentator preview"): an undelayed WHEP output of this source, before
+   * its time offsets, built at activation. SRT, EFP and clip sources only —
+   * any other source kind is rejected with 400.
+   */
+  commentatorPreview: z.boolean().optional(),
   record: RecordModeInput.optional(),
 });
+
+/**
+ * OL-82 spec §3.5: a source assignment no longer takes the OL-81 TAMS capture
+ * flag. A body that still sends it is refused (rather than silently stripped by
+ * zod) so a stale Studio fails visibly. Checked on the raw body.
+ */
+export const SOURCE_CAPTURE_REMOVED_ERROR =
+  "capture was removed; choose sources in the tams output assignment's feeds";
 
 const RecordInput = z.object({ record: RecordModeInput });
 
@@ -1196,8 +1421,8 @@ async function checkInputRecordable(
       status: 409,
       reason: 'record-cap-reached',
       error: config.recordingMaxInputs === 0
-        ? 'Input recording is turned off on this instance (RECORDING_MAX_INPUTS=0)'
-        : `At most ${config.recordingMaxInputs} inputs can be recorded per production (RECORDING_MAX_INPUTS)`,
+        ? 'Input recording is turned off on this instance'
+        : `At most ${config.recordingMaxInputs} inputs can be recorded per production`,
     };
   }
   return undefined;
@@ -1216,13 +1441,101 @@ const GraphicAssignmentInput = z.object({
   dskInput: dskInputSchema,
 });
 
+/**
+ * `feeds` of a multi-feed output assignment (OL-82 spec §3.3), or the
+ * program-only flag of a `recording` one (OL-86); an omitted field keeps (or
+ * defaults).
+ */
+const OutputFeedsInput = z.object({
+  program: z.boolean().optional(),
+  sources: z.array(z.string().min(1).max(FEEDS_SOURCE_ID_MAX)).max(FEEDS_SOURCES_MAX).optional(),
+});
+
 const OutputAssignmentInput = z.object({
   outputId: z.string().min(1),
+  feeds: OutputFeedsInput.optional(),
 });
+
+const OutputAssignmentPatchInput = z.object({
+  feeds: OutputFeedsInput,
+});
+
+/** Why `feeds` is refused on an output type that takes none (OL-82 §3.3, OL-86). */
+const FEEDS_NOT_VALID = 'feeds is only valid on a tams or recording output';
+/** `feeds.sources` on a `recording` assignment (OL-86): the inputs it records are chosen per source. */
+const RECORDING_FEEDS_SOURCES = "feeds.sources is not valid on a recording output: use the source's record setting to record an input";
+
+/** A refusal decided on the freshly read doc inside `mutateProductionDoc`. */
+class AssignmentRefusal extends Error {
+  constructor(readonly statusCode: number, message: string, readonly reason?: string) {
+    super(message);
+    this.name = 'AssignmentRefusal';
+  }
+}
+
+/**
+ * Refuses a `tams` assignment whose `feeds.sources` would hold more sources
+ * than `TAMS_MAX_INPUTS` (OL-89), the save-time twin of `record-cap-reached`.
+ * Thrown inside `mutateProductionDoc`, so a refused write changes nothing.
+ *
+ * `stored` is the assignment's current list (empty on POST). A list over the
+ * limit is refused only when it adds a source not already stored, so an
+ * assignment stored above the limit (e.g. before OL-89, or the limit lowered
+ * since) can still be re-sent unchanged or shrunk one source at a time. Such
+ * assignments are still capped at activation (`tams-capture-skipped`
+ * `capped`, src/lib/tams-flow.ts).
+ */
+function assertWithinTamsCap(sources: readonly string[], stored: readonly string[] = []): void {
+  const max = config.tamsMaxInputs;
+  if (sources.length <= max) return;
+  const before = new Set(stored);
+  if (sources.every((id) => before.has(id))) return;
+  throw new AssignmentRefusal(
+    409,
+    max === 0
+      ? 'Capturing inputs to TAMS is turned off on this instance'
+      : `At most ${max} inputs can be captured to TAMS per production`,
+    'tams-cap-reached',
+  );
+}
+
+const VIRTUAL_WHEP_OUTPUT_ID = '__whep__';
 
 // ---------------------------------------------------------------------------
 // Routes
 // ---------------------------------------------------------------------------
+
+/**
+ * An output's id and type, or null when it does not exist. `__whep__` is the
+ * virtual WHEP output (no document). Other read errors are thrown.
+ */
+async function loadOutputType(outputId: string): Promise<Pick<OutputDoc, '_id' | 'outputType'> | null> {
+  if (outputId === VIRTUAL_WHEP_OUTPUT_ID) return { _id: outputId, outputType: 'whep' };
+  try {
+    const od = await getOutputsDb().get(outputId);
+    return { _id: od._id, outputType: od.outputType };
+  } catch (err) {
+    if (isDocNotFoundError(err)) return null;
+    throw err;
+  }
+}
+
+/** The response for a failed output-assignment write (refusal, gone, conflict, DB down). */
+function sendAssignmentWriteError(reply: FastifyReply, log: FastifyBaseLogger, err: unknown, route: string) {
+  if (err instanceof AssignmentRefusal) {
+    return reply.status(err.statusCode).send({
+      error: err.message,
+      statusCode: err.statusCode,
+      ...(err.reason ? { reason: err.reason } : {}),
+    });
+  }
+  if (isDocNotFoundError(err)) return reply.status(404).send({ error: 'Production not found', statusCode: 404 });
+  if (isConflict(err)) {
+    return reply.status(409).send({ error: 'The production was changed concurrently; try again', statusCode: 409 });
+  }
+  log.warn({ err }, `${route} — DB write failed`);
+  return reply.status(503).send({ error: 'Database unavailable', statusCode: 503 });
+}
 
 const productionsRoutes: FastifyPluginAsync = async (fastify) => {
   // List all productions
@@ -1327,12 +1640,18 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
 
       // Stop the live recording part upload with the production (issue #556).
       await stopLiveRecordingUpload(doc._id);
+      // Stop listening for its TAMS capture events (OL-81 #648).
+      stopTamsCaptureTracking(doc._id);
 
-      // Stop and delete the Strom flow if one is running
-      if (doc.stromFlowId) {
+      // Stop and delete the Strom flow if one is running; then delete every
+      // Strom PAT key the production owns before the doc goes (spec
+      // tams-capture.md §6 step 3) — parked segments are left to Strom.
+      const hasTamsKeys = (doc.tamsCredentialKeys ?? []).length > 0;
+      if (doc.stromFlowId || hasTamsKeys) {
         const stromToken = await getStromToken(config.stromToken).catch(() => undefined);
         const strom = new StromClient({ baseUrl: config.stromUrl, token: stromToken });
-        await deactivateStromFlow(doc.stromFlowId, strom).catch(() => undefined);
+        if (doc.stromFlowId) await deactivateStromFlow(doc.stromFlowId, strom).catch(() => undefined);
+        if (hasTamsKeys) await deleteAllTamsKeys(strom, doc._id, doc.tamsCredentialKeys);
       }
 
       // Preserve shared-GPU usage BEFORE destroying the doc (issue #500). A
@@ -1376,7 +1695,10 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
         return reply.status(402).send({ error: gate.message, statusCode: 402 });
       }
 
-      // Guard: reject if any non-WHEP output is already active in another production
+      // Guard: reject if any non-WHEP output is already active in another
+      // production. A `tams` output is shared too: each production writes its
+      // own flows (`tams_key` starts with the production id), so two may run
+      // with the same one at once (OL-82 spec §3.3, OQ11).
       if (doc.outputAssignments && doc.outputAssignments.length > 0) {
         // findTrusted: literal selector written here, no request data (#257)
         const otherActiveProds = await getDb().findTrusted({
@@ -1393,7 +1715,7 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
           if (!activeOutputIds.has(assignment.outputId)) continue;
           let outputDoc: OutputDoc | undefined;
           try { outputDoc = await getOutputsDb().get(assignment.outputId); } catch { continue; }
-          if (outputDoc.outputType === 'whep') continue;
+          if (outputDoc.outputType === 'whep' || outputDoc.outputType === 'tams') continue;
           const conflictProd = otherActiveProds.docs.find((p) =>
             ((p as unknown as ProductionDoc).outputAssignments ?? []).some((a) => a.outputId === assignment.outputId),
           ) as unknown as ProductionDoc | undefined;
@@ -1519,6 +1841,9 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
     // Stop the live part upload and wait for a running pass, so the sweep below
     // only finds the last part and earlier failures, and never races it (#556).
     const liveSession = await stopLiveRecordingUpload(doc._id);
+    // Stop listening for TAMS capture events (OL-81 #648, spec tams-capture.md
+    // §4.6); the doc write below retires the PAT key and clears the run.
+    stopTamsCaptureTracking(doc._id);
     let lastRecordingUpload: RecordingUploadSummary | undefined;
     if (doc.stromFlowId) {
       const stromToken = await getStromToken(config.stromToken).catch((err) => { log.error({ errMsg: err instanceof Error ? err.message : String(err) }, "SAT exchange failed — proceeding without auth"); return undefined; });
@@ -1528,35 +1853,13 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
       // the current segment and upload Strom's local recordings to object
       // storage. Best-effort: a failed upload must not block teardown. The
       // outcome is stored on the production as `lastRecordingUpload` (#534).
-      if (doc.recorderBlockId) {
-        // Absent on a production activated before OL-32a: that one runs builtin.recorder.
-        const recorderType: RecorderType = doc.recorderType ?? 'recorder';
-        if (recorderType === 'liverecorder') {
-          // Live Recorder finalises every open file inside the flow stop, so
-          // stop first and then upload everything; no split-now (spec §5.4).
-          // deactivateStromFlow's own stop below is then a no-op.
-          try {
-            await strom.flows.stop(doc.stromFlowId);
-          } catch (err) {
-            log.warn({ err, productionId: doc._id }, 'Strom flow stop before the recording upload failed — uploading what is on Strom');
-          }
-        }
-        lastRecordingUpload = await uploadProductionRecording(
-          doc, doc.stromFlowId, doc.recorderBlockId, recorderType, strom, stromToken, log, liveSession,
-        );
-      }
+      lastRecordingUpload = await uploadRecordingBeforeTeardown(doc, strom, stromToken, log, liveSession);
 
       await deactivateStromFlow(doc.stromFlowId, strom);
     }
 
-    // Tear down the Open Intercom talkback grouping (all its lines) with the
-    // production lifecycle (issue #302). Best-effort: a failed teardown must not
-    // block deactivation, mirroring the Strom/recording teardown contract.
-    if (doc.intercomProductionId && isIntercomEnabled()) {
-      await teardownIntercomProduction(doc.intercomProductionId).catch((err) => {
-        log.warn({ err, productionId: doc._id }, 'intercom teardown failed — continuing deactivation');
-      });
-    }
+    // Tear down the Open Intercom talkback grouping (issue #302, #600, #617).
+    await teardownIntercomForProduction(doc, log);
 
     // Revoke the production's outstanding guest invites and mark any live guest
     // sessions `left` (issue #325). A guest invite token is the security
@@ -1575,6 +1878,9 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
 
   // Assign a source to a mixer input
   fastify.post<{ Params: { id: string } }>('/api/v1/productions/:id/sources', async (req, reply) => {
+    if (req.body !== null && typeof req.body === 'object' && Object.hasOwn(req.body, 'capture')) {
+      return reply.status(400).send({ error: SOURCE_CAPTURE_REMOVED_ERROR });
+    }
     const body = SourceAssignmentInput.parse(req.body);
     if (body.record === 'passthrough') return sendRecordRefusal(reply, RECORD_MODE_UNSUPPORTED);
     const assignment: ProductionSourceAssignment = {
@@ -1584,10 +1890,33 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
       ...(body.returnFeed
         ? { returnFeed: { synced: body.returnFeed.synced, lowLatency: body.returnFeed.lowLatency } }
         : {}),
+      ...(body.commentatorPreview ? { commentatorPreview: true } : {}),
       // Replace semantics, like returnFeed: absent (or 'off') turns recording
       // off for this input. 'off' is stored as absent (OL-32, spec §2.1).
       ...(body.record === 'transcode' ? { record: 'transcode' as const } : {}),
     };
+    // A commentator preview taps the source's raw input block, which only SRT,
+    // EFP and clip inputs have (PREVIEW_STREAM_TYPES) — reject it on any other
+    // source kind (WHIP guest slots, HTML, test patterns) rather than silently
+    // building nothing at activation.
+    if (body.commentatorPreview) {
+      let streamType: string | undefined = VIRTUAL_SOURCES[body.sourceId]?.streamType;
+      if (!streamType) {
+        try {
+          streamType = (await getSourcesDb().get(body.sourceId)).streamType;
+        } catch (err) {
+          if (!isDocNotFoundError(err)) {
+            return reply.status(503).send({ error: 'Database unavailable', statusCode: 503 });
+          }
+        }
+      }
+      if (!streamType || !PREVIEW_STREAM_TYPES.has(streamType)) {
+        return reply.status(400).send({
+          error: 'commentatorPreview is only supported on SRT, EFP and clip sources',
+          statusCode: 400,
+        });
+      }
+    }
     for (let attempt = 0; attempt < MAX_DB_WRITE_RETRIES; attempt++) {
       try {
         const doc = await getDb().get(req.params.id);
@@ -1601,7 +1930,9 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
           ? doc.sources.map((s, i) => (i === existing ? assignment : s))
           : [...doc.sources, assignment];
         const sources = [...unsorted].sort((a, b) => a.mixerInput.localeCompare(b.mixerInput));
-        const updated: ProductionDoc = { ...doc, sources, updatedAt: new Date().toISOString() };
+        // The replaced source leaves every `feeds.sources` in this same write
+        // when it is on no other pad; the new one starts unticked (OL-82 spec §3.3).
+        const updated: ProductionDoc = { ...withSourcesPruned(doc, sources), updatedAt: new Date().toISOString() };
         const response = await getDb().insert(updated);
         return reply.status(201).send({ ...assignment, _rev: response.rev });
       } catch (err) {
@@ -1626,9 +1957,10 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
           const doc = await getDb().get(req.params.id);
           const exists = doc.sources.some((s) => s.mixerInput === req.params.mixerInput);
           if (!exists) return reply.status(404).send({ error: 'Source assignment not found', statusCode: 404 });
+          // A source on no other pad leaves every `feeds.sources` in this same
+          // write (OL-82 spec §3.3).
           const updated: ProductionDoc = {
-            ...doc,
-            sources: doc.sources.filter((s) => s.mixerInput !== req.params.mixerInput),
+            ...withSourcesPruned(doc, doc.sources.filter((s) => s.mixerInput !== req.params.mixerInput)),
             updatedAt: new Date().toISOString(),
           };
           await getDb().insert(updated);
@@ -1744,22 +2076,156 @@ const productionsRoutes: FastifyPluginAsync = async (fastify) => {
     }
   );
 
-  // Assign an output to a production
+  // Assign an output to a production. A multi-feed output (`tams`) carries
+  // `feeds`, stored with the defaults filled in; at most one `tams` output per
+  // production (OL-82 spec §3.3). A `recording` output takes `feeds.program`
+  // only (OL-86), stored only when false: absent = program recorded.
   fastify.post<{ Params: { id: string } }>('/api/v1/productions/:id/outputs', async (req, reply) => {
     const body = OutputAssignmentInput.parse(req.body);
+    let doc: ProductionDoc;
     try {
-      const doc = await getDb().get(req.params.id);
-      const already = (doc.outputAssignments ?? []).some((o) => o.outputId === body.outputId);
-      if (already) return reply.status(409).send({ error: 'Output already assigned', statusCode: 409 });
-      const assignment: ProductionOutputAssignment = { outputId: body.outputId };
-      const outputAssignments = [...(doc.outputAssignments ?? []), assignment];
-      const updated: ProductionDoc = { ...doc, outputAssignments, updatedAt: new Date().toISOString() };
-      const response = await getDb().insert(updated);
-      return reply.status(201).send({ ...assignment, _rev: response.rev });
-    } catch {
-      return reply.status(404).send({ error: 'Production not found', statusCode: 404 });
+      doc = await getDb().get(req.params.id);
+    } catch (err) {
+      if (isDocNotFoundError(err)) return reply.status(404).send({ error: 'Production not found', statusCode: 404 });
+      req.log.warn({ err }, 'POST /productions/:id/outputs — DB read failed');
+      return reply.status(503).send({ error: 'Database unavailable', statusCode: 503 });
+    }
+    // The output, and the type of every output already assigned (for the one-tams check).
+    let output: Pick<OutputDoc, '_id' | 'outputType'>;
+    const assignedTypes = new Map<string, OutputDoc['outputType']>();
+    try {
+      const loaded = await loadOutputType(body.outputId);
+      if (!loaded) return reply.status(400).send({ error: 'Output not found', statusCode: 400 });
+      output = loaded;
+      for (const a of doc.outputAssignments ?? []) {
+        const t = await loadOutputType(a.outputId);
+        if (t) assignedTypes.set(a.outputId, t.outputType);
+      }
+    } catch (err) {
+      req.log.warn({ err }, 'POST /productions/:id/outputs — output read failed');
+      return reply.status(503).send({ error: 'Database unavailable', statusCode: 503 });
+    }
+    const multiFeed = MULTI_FEED_OUTPUT_TYPES.has(output.outputType);
+    const programFlag = PROGRAM_FLAG_OUTPUT_TYPES.has(output.outputType);
+    try {
+      const written = await mutateProductionDoc(req.params.id, (fresh) => {
+        const current = fresh.outputAssignments ?? [];
+        if (current.some((o) => o.outputId === body.outputId)) {
+          throw new AssignmentRefusal(409, 'Output already assigned');
+        }
+        if (body.feeds !== undefined && !multiFeed && !programFlag) {
+          throw new AssignmentRefusal(400, FEEDS_NOT_VALID);
+        }
+        if (programFlag && body.feeds?.sources !== undefined) {
+          throw new AssignmentRefusal(400, RECORDING_FEEDS_SOURCES);
+        }
+        // By output type, not by whether an assignment carries `feeds`: a
+        // recording's program flag is `feeds` too (OL-86).
+        if (output.outputType === 'tams' && current.some((o) => assignedTypes.get(o.outputId) === 'tams')) {
+          throw new AssignmentRefusal(409, 'Only one TAMS output can be assigned to a production');
+        }
+        const assignment: ProductionOutputAssignment = { outputId: body.outputId };
+        if (multiFeed) {
+          const feeds = mergeFeeds(undefined, body.feeds);
+          const unknown = firstUnassignedFeedSource(feeds, fresh.sources);
+          if (unknown !== null) throw new AssignmentRefusal(400, `feeds.sources: ${unknown} is not assigned to this production`);
+          if (output.outputType === 'tams') assertWithinTamsCap(feeds.sources);
+          assignment.feeds = feeds;
+        } else if (programFlag) {
+          const feeds = storedProgramFeeds(body.feeds?.program ?? true);
+          if (feeds) assignment.feeds = feeds;
+        }
+        return { ...fresh, outputAssignments: [...current, assignment] };
+      });
+      const stored = written?.doc.outputAssignments?.find((o) => o.outputId === body.outputId);
+      return reply.status(201).send({
+        outputId: body.outputId,
+        ...(multiFeed && stored?.feeds ? { feeds: stored.feeds } : {}),
+        // The effective flag, so a client need not know that "absent" means on.
+        ...(programFlag ? { feeds: { program: recordsProgram(stored) } } : {}),
+        _rev: written?.rev,
+      });
+    } catch (err) {
+      return sendAssignmentWriteError(reply, req.log, err, 'POST /productions/:id/outputs');
     }
   });
+
+  // Change the feeds of a multi-feed output assignment (OL-82 spec §3.3), or
+  // the program flag of a recording one (OL-86). Read at activation: a change
+  // made while the production is on air applies from the next one.
+  fastify.patch<{ Params: { id: string; outputId: string } }>(
+    '/api/v1/productions/:id/outputs/:outputId',
+    async (req, reply) => {
+      const body = OutputAssignmentPatchInput.parse(req.body);
+      let doc: ProductionDoc;
+      try {
+        doc = await getDb().get(req.params.id);
+      } catch (err) {
+        if (isDocNotFoundError(err)) return reply.status(404).send({ error: 'Production not found', statusCode: 404 });
+        req.log.warn({ err }, 'PATCH /productions/:id/outputs/:outputId — DB read failed');
+        return reply.status(503).send({ error: 'Database unavailable', statusCode: 503 });
+      }
+      if (!(doc.outputAssignments ?? []).some((o) => o.outputId === req.params.outputId)) {
+        return reply.status(404).send({ error: 'Output assignment not found', statusCode: 404 });
+      }
+      let output: Pick<OutputDoc, '_id' | 'outputType'> | null;
+      try {
+        output = await loadOutputType(req.params.outputId);
+      } catch (err) {
+        req.log.warn({ err }, 'PATCH /productions/:id/outputs/:outputId — output read failed');
+        return reply.status(503).send({ error: 'Database unavailable', statusCode: 503 });
+      }
+      const programFlag = !!output && PROGRAM_FLAG_OUTPUT_TYPES.has(output.outputType);
+      if (!output || (!MULTI_FEED_OUTPUT_TYPES.has(output.outputType) && !programFlag)) {
+        return reply.status(400).send({ error: FEEDS_NOT_VALID, statusCode: 400 });
+      }
+      if (programFlag && body.feeds.sources !== undefined) {
+        return reply.status(400).send({ error: RECORDING_FEEDS_SOURCES, statusCode: 400 });
+      }
+      try {
+        const written = await mutateProductionDoc(req.params.id, (fresh) => {
+          const current = fresh.outputAssignments ?? [];
+          const existing = current.find((o) => o.outputId === req.params.outputId);
+          if (!existing) throw new AssignmentRefusal(404, 'Output assignment not found');
+          if (programFlag) {
+            // Stored only when program is off; on removes the key (OL-86).
+            const feeds = storedProgramFeeds(body.feeds.program ?? recordsProgram(existing));
+            const { feeds: _old, ...rest } = existing;
+            const next: ProductionOutputAssignment = feeds ? { ...rest, feeds } : rest;
+            return {
+              ...fresh,
+              outputAssignments: current.map((o) => (o.outputId === req.params.outputId ? next : o)),
+            };
+          }
+          const feeds = mergeFeeds(existing.feeds, body.feeds);
+          const unknown = firstUnassignedFeedSource(feeds, fresh.sources);
+          if (unknown !== null) throw new AssignmentRefusal(400, `feeds.sources: ${unknown} is not assigned to this production`);
+          // Only when the body sets sources, and only a list that adds a source
+          // not already stored: an assignment stored above the limit (e.g.
+          // before OL-89, or the limit lowered since) can still change
+          // `program`, be re-sent or shrink; activation caps it as before.
+          if (output.outputType === 'tams' && body.feeds.sources !== undefined) {
+            assertWithinTamsCap(feeds.sources, isOutputFeeds(existing.feeds) ? existing.feeds.sources : []);
+          }
+          return {
+            ...fresh,
+            outputAssignments: current.map((o) => (o.outputId === req.params.outputId ? { ...o, feeds } : o)),
+          };
+        });
+        const stored = written?.doc;
+        const assignment = stored?.outputAssignments?.find((o) => o.outputId === req.params.outputId);
+        const feeds = programFlag ? { program: recordsProgram(assignment) } : assignment?.feeds;
+        const live = (stored ?? doc).status === 'active' || (stored ?? doc).status === 'activating';
+        return reply.send({
+          outputId: req.params.outputId,
+          feeds,
+          appliesFrom: live ? 'next-activation' : 'now',
+        });
+      } catch (err) {
+        return sendAssignmentWriteError(reply, req.log, err, 'PATCH /productions/:id/outputs/:outputId');
+      }
+    },
+  );
 
   // Remove an output assignment
   fastify.delete<{ Params: { id: string; outputId: string } }>(

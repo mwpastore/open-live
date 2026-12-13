@@ -4,6 +4,8 @@
 // runtime, by which point every module in the cycle is fully initialised.
 import { isGuestSigningKeyAvailable } from './lib/guest-signing-key.js';
 import { resolveGpuMetering } from './lib/gpu-metering-defaults.js';
+import { FatalStartupError } from './lib/fatal-startup-error.js';
+import { setScrubSecretSource } from './lib/secret-scrub.js';
 
 function requireEnv(name: string): string {
   const value = process.env[name];
@@ -66,12 +68,32 @@ function parseRecordingBlockEnv(name: string): RecordingBlockSetting {
 }
 
 /** Parses an optional integer env var that must lie in `[min, max]`; anything else fails startup. */
+/**
+ * An optional integer env var in `[min, max]`; unset or empty = `defaultValue`.
+ * Anything else is a bad setting retrying cannot fix: `FatalStartupError`
+ * (repo-patterns "A bad-setting error ... must be a `FatalStartupError`").
+ */
 function parseIntRangeEnv(name: string, defaultValue: number, min: number, max: number): number {
   const raw = process.env[name];
   if (raw === undefined || raw.trim() === '') return defaultValue;
   const value = Number(raw);
   if (!Number.isInteger(value) || value < min || value > max) {
-    throw new Error(`Environment variable ${name} must be an integer from ${min} to ${max}, got "${raw}"`);
+    throw new FatalStartupError(`Environment variable ${name} must be an integer from ${min} to ${max}, got "${raw}"`);
+  }
+  return value;
+}
+
+/**
+ * `TAMS_RETENTION_S` (OL-81, spec tams-capture.md §9.1): 0 (keep everything) or
+ * an integer from 30 to 2 592 000 (30 days); unset or empty = 0. Anything else
+ * is a `FatalStartupError`.
+ */
+function parseTamsRetentionEnv(name: string): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return 0;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || !(value === 0 || (value >= 30 && value <= 2_592_000))) {
+    throw new FatalStartupError(`Environment variable ${name} must be 0 or an integer from 30 to 2592000, got "${raw}"`);
   }
   return value;
 }
@@ -128,6 +150,42 @@ export function buildCouchdbUrl(): string {
   return url.toString();
 }
 
+/** Database used when `COUCHDB_NAME` is unset or empty (today's behaviour). */
+export const DEFAULT_COUCHDB_NAME = 'open-live';
+
+/** CouchDB's database-name rule; names are at most 238 characters. */
+const COUCHDB_NAME_PATTERN = /^[a-z][a-z0-9_$()+/-]*$/;
+const COUCHDB_NAME_MAX_LENGTH = 238;
+
+/**
+ * Why `name` is not a valid CouchDB database name, or `null` when it is. The
+ * value itself is never part of the message: on OSC `COUCHDB_NAME` is the tail
+ * of `DatabaseUrl`, which for a URL with no database path can be part of the
+ * credentials.
+ */
+export function couchdbNameProblem(name: string): string | null {
+  if (name.length <= COUCHDB_NAME_MAX_LENGTH && COUCHDB_NAME_PATTERN.test(name)) return null;
+  return (
+    `Invalid COUCHDB_NAME (value not shown, ${name.length} characters). A CouchDB database name must start with a lowercase letter ` +
+    `(a-z), contain only lowercase letters, digits and the characters _ $ ( ) + - /, ` +
+    `and be at most ${COUCHDB_NAME_MAX_LENGTH} characters long.`
+  );
+}
+
+/**
+ * Parse `COUCHDB_NAME` (OL-49, issue #619): the CouchDB database this instance
+ * keeps its data in. Unset or empty means `open-live`. The name is NOT
+ * validated here: an existing OSC instance whose `DatabaseUrl` tail is not a
+ * valid name (e.g. `/OpenLive`) ran on `open-live` before this setting was
+ * honoured and must keep doing so (#619 AC4), which needs a look at the server.
+ * `resolveDbName()` (`src/db/index.ts`) applies `couchdbNameProblem()`: it
+ * falls back to an `open-live` that holds data, and otherwise stops startup
+ * with a non-retried `FatalStartupError` (AC3).
+ */
+export function buildCouchdbName(): string {
+  return optionalEnv('COUCHDB_NAME') ?? DEFAULT_COUCHDB_NAME;
+}
+
 /**
  * Parse `STROM_PUBLIC_URL`, trailing slashes removed. It is the base of the
  * WHEP URLs given to browsers, so it must be an absolute http(s) URL: without
@@ -165,6 +223,8 @@ const gpuMetering = resolveGpuMetering({
 export const config = {
   port: parseInt(process.env['PORT'] ?? '3000', 10),
   couchdbUrl: buildCouchdbUrl(),
+  /** CouchDB database name, from `COUCHDB_NAME` (default `open-live`). */
+  couchdbName: buildCouchdbName(),
   stromUrl: process.env['STROM_URL'] ?? 'http://localhost:7000',
   /**
    * Base URL browsers use to reach Strom, when it differs from `STROM_URL`
@@ -326,6 +386,12 @@ export const config = {
   minioBucket: optionalEnv('MINIO_BUCKET'),
   minioRegion: optionalEnv('MINIO_REGION') ?? 'us-east-1',
   minioUseSsl: parseBoolEnv('MINIO_USE_SSL', true),
+  /**
+   * Opt-in (default off): accept a `recording` output with no storage target, so
+   * the recording stays on Strom's media path with no upload and no retention.
+   * Without it, such an output is refused with 400.
+   */
+  recordingLocalOnly: parseBoolEnv('RECORDING_LOCAL_ONLY', false),
   /** Optional prefix prepended to every recording object key. */
   recordingKeyPrefix: process.env['RECORDING_KEY_PREFIX'] ?? '',
   /**
@@ -345,10 +411,10 @@ export const config = {
   recordingBlock: parseRecordingBlockEnv('RECORDING_BLOCK'),
   /**
    * Most inputs one production may record to their own files (OL-32, spec
-   * iso-input-recording.md §10.1, Q3). Integer 0-16, default 4; `0` turns input
+   * iso-input-recording.md §10.1, Q3). Integer 0-16, default 8; `0` turns input
    * recording off. Each recorded input adds one H.264 encode on Strom.
    */
-  recordingMaxInputs: parseIntRangeEnv('RECORDING_MAX_INPUTS', 4, 0, 16),
+  recordingMaxInputs: parseIntRangeEnv('RECORDING_MAX_INPUTS', 8, 0, 16),
   /** `bitrate` (kbit/s) of each input recorder's H.264 encode (OL-32). Integer 500-50000, default 4000. */
   recordingInputVideoBitrateKbps: parseIntRangeEnv('RECORDING_INPUT_VIDEO_BITRATE_KBPS', 4000, 500, 50_000),
   // --- Storage connections (issue #520, OL-21, docs/specs/storage-connections.md, ADR-009) ---
@@ -453,17 +519,85 @@ export const config = {
   /** Default guest invite lifetime in seconds. */
   guestInviteTtlS: parsePositiveIntEnv('GUEST_INVITE_TTL_S', 86400),
   /**
-   * Base URL of the Open Intercom manager (Eyevinn/intercom-manager). Optional:
-   * when unset, guest calling still works with WHIP video + WHEP return but no
+   * Base URL of the Open Intercom manager (Eyevinn/intercom-manager), **including
+   * `/api/v1`** (e.g. `https://intercom.example.com/api/v1`). Optional: when
+   * unset, guest calling still works with WHIP video + WHEP return but no
    * talkback line (the fallback is first-class by design — spec §Configuration).
-   * Consumed by a later sub-issue (intercom line provisioning).
    */
   intercomManagerUrl: process.env['INTERCOM_MANAGER_URL'] ?? undefined,
   /**
    * Auth token for the Open Intercom manager. Optional; held server-side only
-   * and redacted in `src/lib/log-redact.ts`. Consumed by a later sub-issue.
+   * and redacted in `src/lib/log-redact.ts`. In `direct` auth mode it is the
+   * manager's `API_KEY`; in `osc` mode it is an OSC Personal Access Token.
    */
   intercomManagerToken: process.env['INTERCOM_MANAGER_TOKEN'] ?? undefined,
+  /**
+   * How `INTERCOM_MANAGER_TOKEN` is used (issue #598, guest-talkback spec OQ3):
+   * - `direct` (default): sent as-is as `Authorization: Bearer <token>`.
+   * - `osc`: the token is an OSC PAT, exchanged for a Service Access Token
+   *   scoped to `eyevinn-intercom-manager` and sent as the Bearer (OSC-hosted,
+   *   SAT-gated manager; leave the instance's `whipAuthKey` unset in that mode).
+   * Any value other than `osc` means `direct`.
+   */
+  intercomManagerAuthMode: (process.env['INTERCOM_MANAGER_AUTH_MODE'] === 'osc' ? 'osc' : 'direct') as
+    | 'osc'
+    | 'direct',
+  /**
+   * Bearer for intercom-manager's per-line WHIP/WHEP endpoints (the manager's
+   * `WHIP_AUTH_KEY`; guest-talkback spec §7, issue #599). Used only by the
+   * talkback proxy in `direct` auth mode; when unset the proxy sends no
+   * `Authorization` (manager WHIP auth off). In `osc` mode the SAT is sent
+   * instead and this is ignored. Held server-side only — never sent to a
+   * browser — and redacted in `src/lib/log-redact.ts` and the logger paths.
+   */
+  intercomWhipAuthKey: process.env['INTERCOM_WHIP_AUTH_KEY'] || undefined,
+  /**
+   * SSRF allowlist for an operator-supplied intercom-manager URL set at runtime
+   * through `/api/v1/intercom-connection` (issue #617, OL-47,
+   * `docs/specs/intercom-connection.md` §6, ADR-013). Comma-separated
+   * private/loopback/link-local IP literals or CIDR ranges the manager URL MAY
+   * point at (a self-hosted manager on a private LAN, e.g. "192.168.1.0/24").
+   * Empty by default: every private/loopback/link-local manager URL is
+   * rejected. Same parsing idiom as `TRUSTED_STORAGE_HOSTS` and matched by the
+   * same `isTrustedHost` matcher (`src/lib/url-validation.ts`). Applies only to
+   * the stored runtime connection; the `INTERCOM_MANAGER_URL` env var is
+   * operator config and is not gated. NEVER add 169.254.0.0/16 or 0.0.0.0/0.
+   */
+  trustedIntercomHosts: (process.env['TRUSTED_INTERCOM_HOSTS'] ?? '')
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean),
+  // --- TAMS connections (OL-81, docs/specs/tams-capture.md §5.2/§9.1, ADR-015 D7) ---
+  /**
+   * SSRF allowlist for operator-supplied TAMS gateway URLs
+   * (`kind: 'tams'` storage connections). Comma-separated private/loopback/link-local IP
+   * literals or CIDR ranges a gateway URL MAY point at, for a self-hosted gateway
+   * on a private LAN (e.g. "192.168.1.0/24"). A trusted host may also use `http:`.
+   * Empty by default: such URLs are refused. Matched by the shared
+   * `isTrustedHost` matcher (`src/lib/url-validation.ts`, ADR-009 D2).
+   * NEVER add 169.254.0.0/16 or 0.0.0.0/0. (TAMS tokens are encrypted with
+   * `STORAGE_CONNECTION_KEY`, read by `src/lib/storage-connection-crypto.ts`;
+   * `TAMS_CONNECTION_KEY` is no longer read, OL-82.)
+   */
+  trustedTamsHosts: (process.env['TRUSTED_TAMS_HOSTS'] ?? '')
+    .split(',')
+    .map((h) => h.trim().toLowerCase())
+    .filter(Boolean),
+  // --- TAMS capture defaults (OL-81, docs/specs/tams-capture.md §9.1) ---
+  // An out-of-range value is a FatalStartupError. A `tams` output's settings
+  // (`OutputDoc.tams`, OL-82) override the first three.
+  /** Default TAMS segment length in ms (the latency lever for a reader at the live edge). 200-10 000, default 500. */
+  tamsSegmentMs: parseIntRangeEnv('TAMS_SEGMENT_MS', 500, 200, 10_000),
+  /** Default rolling buffer in s. 0 = keep everything (default), else 30-2 592 000. */
+  tamsRetentionS: parseTamsRetentionEnv('TAMS_RETENTION_S'),
+  /** Default H.264 bitrate (kbit/s) of each capture encode. 500-50 000, default 4000. */
+  tamsVideoBitrateKbps: parseIntRangeEnv('TAMS_VIDEO_BITRATE_KBPS', 4000, 500, 50_000),
+  /** Most inputs captured per production, refused on save above it (OL-89). 0-16, default 8; 0 = program only. */
+  tamsMaxInputs: parseIntRangeEnv('TAMS_MAX_INPUTS', 8, 0, 16),
+  /** How long (s) a deactivated flow's PAT stays on Strom for draining. 0-604 800, default 86 400. */
+  tamsPatRetainS: parseIntRangeEnv('TAMS_PAT_RETAIN_S', 86_400, 0, 604_800),
+  /** PAT key sweep interval in s. 30-3600, default 300. */
+  tamsPatSweepS: parseIntRangeEnv('TAMS_PAT_SWEEP_S', 300, 30, 3600),
   // --- Shared-GPU usage metering (issue #500, docs/specs/shared-gpu-usage-metering.md, ADR-005) ---
   /**
    * Shared-GPU pool label (e.g. `se-sto01`) surfaced as the `gpu_pool` label /
@@ -514,6 +648,12 @@ export const config = {
    */
   oscWorkspaceId: optionalEnv('OSC_WORKSPACE_ID'),
 } as const;
+
+// Instance secrets scrubbed BY VALUE from upstream error texts (Strom errors,
+// OSC token-service bodies) before they reach a log, a warning or a document
+// (OL-81 #647, `src/lib/secret-scrub.ts`). A getter, so a rotated value (or a
+// test's override) is used on the next call.
+setScrubSecretSource(() => [config.oscPat, config.stromToken]);
 
 /**
  * True once a guest-invite signing key is available — the env override
