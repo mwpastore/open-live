@@ -936,3 +936,113 @@ input recorders run. Gate the `recording` snapshot, the live part upload, its re
 restart and the deactivate upload on `activationRecords(doc)` (program or inputs), not on
 `recorderBlockId`; `recorderBlockId` is only for program-specific work (split-now, the program
 live session).
+
+## An input can own several audio channels — never assume one channel per `mixerInput`
+
+Since multi-track audio (issue #681) a source with `audioTracks` takes one audio mixer channel per
+track, consecutive and in track order. Anything that maps a `mixerInput` to a channel must take
+**all** entries of `assignAudioChannels`/`loadAudioChannels` for that input (AFV_SET, audio follow),
+not the first `find()`; `num_channels` counts tracks, not sources; and per-channel persisted
+settings (`ch{N}_aux{M}_pre`, `audioProcessing.chN`) are only stable because activation remaps
+them by `ProductionDoc.audioChannelLayout` (`audioChannelLayoutPatch`). A new channel-numbered
+persisted setting must be added to `remapChannelSettings` or it will drift onto another strip
+when a track is added. Extra tracks' offset blocks are named `Offset A<pad>.<p>` so the
+`^Offset A(\d+)$` re-resolve in `productions.ts` keeps matching only the first track.
+Runtime paths number channels from the *current* source docs, not the running flow, so a source
+PATCH that changes the track list is a 409 while the source is on air (`audioTrackListChanged` in
+`routes/sources.ts`). The layout remap loads sources with `loadAudioChannels(..., { strict: true })`:
+only a 404 counts as a removed source; any other lookup error skips the remap for that activation.
+
+## Strom media listings flag folders with `is_directory` — read it via `isMediaDir`
+
+Strom's `GET /api/media` entries (`MediaFileEntry` in Strom's `types/src/api.rs`, v0.8.4) carry
+`is_directory`, numeric `size` (0 for folders) and numeric `modified` (epoch seconds). Until OL-97
+(#691) open-live's `MediaEntry` read `is_dir`, which Strom never sends, so every folder looked like
+a file: deactivate reported `recordings/<pid>/video_in_N` as a failed download (404) and never swept
+leftover input folders. Classify entries only through `isMediaDir()` in `src/lib/strom-media.ts`
+(kept out of `strom.ts` because many tests replace that module wholesale), and write listing
+fixtures in Strom's real wire shape.
+
+## Deactivate's recording upload runs after the response — tests must wait for it
+
+Since OL-96 (#690) deactivate (explicit and idle) stops Strom, snapshots the recorder files into
+a `recording-upload-job` doc and returns; the upload, the `RecordingDoc` upserts, the Strom
+deletes and `lastRecordingUpload` all happen afterwards in `services/recording-upload-job.ts`.
+A test that asserts any of those after `POST .../deactivate` or `deactivateProduction()` must
+`await waitForRecordingUploadJobs()` first, and call `resetRecordingUploadJobsForTests()` in
+`afterEach`. A test that mocks `../db/index.js` should also mock `getRecordingUploadJobsDb`
+(without it the job still runs, just unpersisted, and logs a warning). The ended doc no longer
+carries `lastRecordingUpload` (except a `no-storage-target`/`connection-*` outcome): it is the
+second production write.
+
+Two more non-obvious points from the same change:
+- Strom's `builtin.recorder` registers no stop drain, so `flows.stop` sets the pipeline to NULL
+  without an EOS through `splitmuxsink` and the open part is never finalised. Deactivate
+  therefore splits first and waits (≤ 2 s, `setSplitBeforeStopMaxMsForTests(0)` in tests) for the
+  next part to appear before stopping. The Live Recorder finalises inside the stop.
+- The #366 `_rev` guard (`isStillRecording`) cannot protect a background upload — ending the
+  production always changes `_rev`. Protection is the fixed snapshot plus in-memory claims
+  (`services/recording-file-claims.ts`) that the live part upload and the next snapshot skip.
+
+## Strom WS events sent at `flows.start` need the activation hold — `MpegTsSrtAudioMap` too
+
+Strom sends `MpegTsSrtAudioMap` (issue #591) when an SRT input's caller connects, which can be
+right after `flows.start` and long before activation reaches its tracking step. It is re-sent
+only on the next caller reconnect, so a missed one is gone for the whole broadcast. Activation
+therefore takes the shared socket hold (`holdRecorderEvents`, `strom-recorder-events.ts`)
+whenever an SRT source selects a stream k > 0, not only for recording/TAMS outputs, and the
+socket's replay buffer keeps the newest map per `(flow_id, block_id)`. Every stop path that stops
+TAMS tracking must also call `stopAudioMapTracking` (deactivate, idle watchdog, delete,
+activation failure/abort). Runtime `stream-not-present` warnings are appended to and removed from
+`activationWarnings` with `mutateProductionDoc`, guarded on `stromFlowId` + live status, so a late
+event cannot bring a warning back after a stop.
+
+## A new stop path must untrack the flow from flow-health before it stops the flow
+
+`src/services/flow-health.ts` (issue #697) ends an `active` production with
+`endedReason: 'flow-error'` when Strom reports its flow stopped (`FlowStopped`, a
+non-`Playing` `FlowStateChanged`, or `running: false` on the 5 s flow-list poll). Strom
+sends `FlowStopped` for **our own** stops too, and the doc stays `active` on that flow
+until the stop's final write. So every stop path calls `untrackProductionFlow(id)`
+before it stops or deletes the flow — the explicit deactivate (`runDeactivation`), the
+idle watchdog and production delete all do. A new stop path that skips it races into a
+second, `flow-error` deactivation. The explicit deactivate is additionally covered by
+`isDeactivationInFlight`. The flow-health watch is also one more subscriber on the
+shared Strom event socket while any production is active, so a test that asserts
+`recorderEventSubscriberCount()` or leaves a production active across tests must
+account for it (`__resetFlowHealthForTests()`).
+
+## Output errors are attributed by `outputBlocks`, never by slug
+
+A Strom `PipelineError` from an output, a recording or a TAMS capture is shown as an
+`outputErrors` entry and a `degraded` output (issue #701, spec
+`docs/specs/output-failure-reporting.md`, ADR-016). Attribution is an exact lookup of the error's
+block id (the `source` prefix before the first `:`) in `ProductionDoc.outputBlocks`, which the flow
+generator writes at activation. Never match back from the `b-out-<idSlug>-…` id: `idSlug` is only
+the last 8 alphanumerics of the output id and cannot name helpers, input recorders or TAMS blocks.
+So **a new block or element the generator builds for an output part must be added to
+`outputBlocks`** (`addOutputBlock` in `flow-generator.ts`, `TamsFlowParts.flowIds` in
+`tams-flow.ts`), or its errors are silently not shown. A shared helper maps to every part it
+feeds (`mapSharedEncoders`: `Enc PGM` → recorder/RTMP/SRT, `Enc View` → WHEP outputs only).
+`outputBlocks` is internal: `toProductionView` strips it, and both fields are cleared by
+`deactivatedDoc`, the activation-failure reset and the activation write. REST, `PRODUCTION_STATUS`
+and the WS connect snapshot all read flow-health's in-memory `outputErrorsFor()`; the doc copy is
+written only when an entry is first created and is read back only by `seedActiveProductions()` after
+a restart. Every `PipelineError` text (also `lastError`/`endedError`) goes through
+`scrubPipelineError()` — `scrubUrlSecrets` + the production's own secret values
+(`collectProductionSecrets`) + the instance secrets — before the 500-character cut, never after it.
+
+## A contained Strom failure is a `PipelineWarning`, not a `PipelineError`
+
+Since Eyevinn/strom#1527 (Strom `main` @ `e47e18de`, issue #704), an error from inside a branch
+Strom has contained (a guarded output consumer of the mixer's `pgm_out`/`multiview_out`, a
+mixer-input guard, a recorder track) is posted as `PipelineWarning` with
+`contained: { block_id, part? }`, **not** as `PipelineError`. So the `PipelineError` attribution
+path never sees it: flow-health's contained path must *create* the `outputErrors` entry
+(`state: 'stopped'`), not only upgrade an `'error'` one. `strom-recorder-events.ts` dispatches a
+`PipelineWarning` only when `contained` is present (kind `contained`); ordinary warnings are dropped
+there. A contained warning never runs the fatal rules and never becomes `lastError`, so a contained
+failure of the mixer's own parts (`block_id` = the mixer block, `part: "input"`) ends nothing.
+`'stopped'` is sticky for the activation: a later `PipelineError` updates the entry's text and count
+but never reverts it. Look up `contained.block_id`, not the `source` prefix — they agree today, but
+`block_id` is the field Strom defines for this.

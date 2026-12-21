@@ -1,5 +1,6 @@
 import { config, objectStorageMissingVars } from './config.js';
 import { startIdleWatchdog } from './services/idle-watchdog.js';
+import { startFlowHealth } from './services/flow-health.js';
 import { startGpuUsageSweep, stopGpuUsageSweep } from './services/gpu-usage.js';
 import { stopTamsCredentialSweep } from './services/tams-credential-sweep.js';
 import { startPortReservation, stopPortReservation } from './services/port-reservation.js';
@@ -8,6 +9,7 @@ import { connectDbAndInit, startDbConnectRetry, stopDbConnectRetry } from './lib
 import { buildServer } from './server.js';
 import { isFatalStartupError } from './lib/fatal-startup-error.js';
 import { warnIfTamsConnectionKeySet } from './lib/tams-connection.js';
+import { warnIfRemovedStorageBitrateEnvSet } from './lib/storage-encode-bitrate.js';
 
 async function main() {
   // API_KEY is required in production. Without it every route is unauthenticated,
@@ -81,6 +83,11 @@ async function main() {
   // set; the message names the variables only, never a value.
   warnIfTamsConnectionKeySet((msg) => console.warn(`[tams] ${msg}`));
 
+  // OL-93 (issue #683): one storage encode bitrate rule replaced
+  // RECORDING_INPUT_VIDEO_BITRATE_KBPS and TAMS_VIDEO_BITRATE_KBPS. One warning
+  // per variable still set; the instance starts normally.
+  warnIfRemovedStorageBitrateEnvSet((msg) => console.warn(`[storage-encode] ${msg}`));
+
   // A partial MinIO config is treated as no object storage: recordings stay on
   // Strom and are never uploaded. Warn so a typo'd or forgotten var is visible.
   const missingStorageVars = objectStorageMissingVars();
@@ -116,6 +123,8 @@ async function main() {
   }
 
   startIdleWatchdog(app.log);
+  // End a production whose Strom flow stops on an error (issue #697).
+  startFlowHealth(app.log);
   // Shared-GPU usage settle sweep (issue #500). No-op unless metering is enabled
   // (`isGpuMeteringEnabled()`: explicit GPU_POOL, or the platform default for a
   // managed shared-Strom instance, issues #537/#547, always on), so self-hosted / BYO-Strom

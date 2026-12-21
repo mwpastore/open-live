@@ -1,7 +1,8 @@
 import { randomUUID } from 'crypto';
 import type {
   ProductionDoc, SourceDoc, GraphicDoc, OutputDoc, ClipReference, ActivationWarning, AudioStreamNotAppliedReason,
-  RecorderType, ActiveInputRecording, TamsCaptureRun, OutputFeeds,
+  RecorderType, ActiveInputRecording, RecordingAudioTrack, TamsCaptureRun, OutputFeeds, ProductionSourceAssignment,
+  OutputBlockRef,
 } from '../db/types.js';
 import { getSourcesDb, getGraphicsDb } from '../db/index.js';
 import { deserializeClipReference } from './clip-reference.js';
@@ -12,7 +13,8 @@ import { decryptAddressPassphrase } from './srt-passphrase-crypto.js';
 import { decryptStreamKey } from './rtmp-credentials-crypto.js';
 import { composeRtmpUrl } from './rtmp.js';
 import { safeFlowProjection } from './log-redact.js';
-import { VIRTUAL_SOURCES, assignAudioChannels } from './audio-channels.js';
+import { VIRTUAL_SOURCES, assignAudioChannels, audioChannelLabel, audioTrackLabel, sourceAudioTracks, type AudioChannel } from './audio-channels.js';
+import type { AudioMapInput } from './audio-map.js';
 import { assignReturnBuses, returnSendMatrix } from './return-feeds.js';
 import { buildStromPropsFromStore } from './audio-processing.js';
 import { withGuestSlotStudioInputSuffix } from './mixer-input-map.js';
@@ -22,6 +24,7 @@ import { assignPortsToFlow, unassignPortsFromFlow } from '../services/port-reser
 import { listenerPortRequest } from '../services/listener-ports.js';
 import { effectiveTamsOutputSettings, stromHasTamsCapture } from './tams-capture.js';
 import { buildTamsBlocks, selectTamsInputs, type TamsFlowParts, type TamsBlockConnection } from './tams-flow.js';
+import { storageEncodeBitrateKbps } from './storage-encode-bitrate.js';
 import { discardTamsKey, pushTamsPat, resolveTamsConnection } from './tams-credentials.js';
 import { mergeFeeds, recordsProgram } from './output-feeds.js';
 import { scrubbedErrorMessage, truncateText } from './secret-scrub.js';
@@ -93,6 +96,8 @@ export interface ActivationResult {
   sourceOffsetBlockIds: Record<string, string>;
   /** Maps mixerInput → audio time_offset block ID (one per source with audio, keyed same as sourceOffsetBlockIds) */
   sourceAudioOffsetBlockIds: Record<string, string>;
+  /** Maps mixerInput → audio time_offset block IDs of a source's second and later tracks (issue #681); empty or absent without multi-track sources */
+  sourceAudioTrackOffsetBlockIds?: Record<string, string[]>;
   /** Maps mixerInput → builtin.media_player block ID (one per 'clip' source) — used by the clip cue/play control surface */
   clipPlayerBlockIds: Record<string, string>;
   /**
@@ -127,14 +132,6 @@ export interface ActivationResult {
    */
   mixerInputMap: Record<string, number>;
   /**
-   * Audio-only fast return endpoints (`returnFeed.lowLatency`), keyed by the
-   * guest's mixerInput. Empty when no guest asked for one or the conversation
-   * flow could not start.
-   */
-  fastWhepEntries: Array<{ mixerInput: string; endpointId: string }>;
-  /** The running fast-feed router, when the conversation flow started. */
-  fastFeedRouter?: FastFeedRouter;
-  /**
    * What TAMS capture (OL-81) this activation built (spec §4.6 step 3,
    * §5.1), persisted as `ProductionDoc.tamsCaptureRun`. Undefined when no TAMS
    * block is in the running flow (capture off, unavailable, or the §4.6
@@ -148,6 +145,72 @@ export interface ActivationResult {
    * flow before the production goes live (security consult req. 7).
    */
   tamsCredentialKey?: string;
+  /**
+   * SRT inputs built with `map_audio_by_pid` and their applied tracks k > 0
+   * (issue #591): the activation route watches Strom's `MpegTsSrtAudioMap` for
+   * these blocks and reports each track whose stream the feed does not carry.
+   * Absent when no input selects a stream.
+   */
+  audioMapInputs?: AudioMapInput[];
+  /**
+   * Every block/element id this activation built for an output part (an
+   * output, the program recording, one input recording, one TAMS flow) or for
+   * a helper feeding it, mapped to the part(s) it belongs to (issue #701, spec
+   * output-failure-reporting.md §4.1). Full ids, never the slug; an owning
+   * block maps to exactly one ref, a helper (`Enc PGM`, `Enc View`, encoders,
+   * queues) to every part it feeds. Persisted as `ProductionDoc.outputBlocks`.
+   */
+  outputBlocks: Record<string, OutputBlockRef[]>;
+  /**
+   * Audio-only fast return endpoints (`returnFeed.lowLatency`), keyed by the
+   * guest's mixerInput. Empty when no guest asked for one or the conversation
+   * flow could not start.
+   */
+  fastWhepEntries: Array<{ mixerInput: string; endpointId: string }>;
+  /** The running fast-feed router, when the conversation flow started. */
+  fastFeedRouter?: FastFeedRouter;
+}
+
+/** The fixed `outputName` of the virtual `__whep__` output, which has no OutputDoc (issue #701). */
+export const VIRTUAL_WHEP_OUTPUT_NAME = 'WHEP Output';
+
+/** Key of one output part: `(outputId, mixerInput)`. */
+function outputPartKey(ref: Pick<OutputBlockRef, 'outputId' | 'mixerInput'>): string {
+  return `${ref.outputId}\n${ref.mixerInput ?? ''}`;
+}
+
+/** Map `id` to `ref` in `map`, once per output part. */
+function addOutputBlock(map: Record<string, OutputBlockRef[]>, id: string, ref: OutputBlockRef): void {
+  const refs = (map[id] ??= []);
+  if (!refs.some((r) => outputPartKey(r) === outputPartKey(ref))) refs.push(ref);
+}
+
+/**
+ * Map the template's shared encoders to the output parts they feed (issue
+ * #701, spec §4.1): `Enc PGM` → every part whose owning block has a link from
+ * it (program recorder, RTMP, SRT); `Enc View` → every `whep` output linked
+ * from it. Guest returns and the template `PGM Output` also consume `Enc View`
+ * but are not output parts, so they are not in `map` and are not listed.
+ */
+function mapSharedEncoders(flow: FlowTopology, map: Record<string, OutputBlockRef[]>): void {
+  for (const name of ['Enc PGM', 'Enc View']) {
+    const enc = flow.blocks.find(
+      (b) =>
+        (b as Record<string, unknown>)['block_definition_id'] === 'builtin.videoenc' &&
+        (b as Record<string, unknown>)['name'] === name,
+    ) as Record<string, unknown> | undefined;
+    if (!enc) continue;
+    const encId = enc['id'] as string;
+    for (const link of flow.links) {
+      const l = link as Record<string, unknown>;
+      if (((l['from'] as string | undefined) ?? '').split(':')[0] !== encId) continue;
+      const target = ((l['to'] as string | undefined) ?? '').split(':')[0]!;
+      for (const ref of map[target] ?? []) {
+        if (name === 'Enc View' && ref.outputType !== 'whep') continue;
+        addOutputBlock(map, encId, ref);
+      }
+    }
+  }
 }
 
 /** Optional inputs of {@link activateStromFlow}. */
@@ -269,8 +332,29 @@ function findPgmFeedPad(flow: FlowTopology): string | null {
       (b as Record<string, unknown>)['block_definition_id'] === 'builtin.videoenc' &&
       (b as Record<string, unknown>)['name'] === 'Enc PGM',
   ) as Record<string, unknown> | undefined;
-  if (encPgm) return `${encPgm['id'] as string}:video_out`;
+  if (encPgm) return `${encPgm['id'] as string}:encoded_out`;
   return null;
+}
+
+/**
+ * Drops the template's full-rate `Enc PGM` encode when nothing consumes it
+ * (issue #684). Its only static consumer is the template `SRT Output`, which is
+ * stripped; only recorder/liverecorder, RTMP and SRT outputs link it back in.
+ * Without one of those it would encode the program at 10 Mbit/s into nothing.
+ */
+function dropUnusedEncPgm(flow: FlowTopology): void {
+  const encPgm = flow.blocks.find(
+    (b) =>
+      (b as Record<string, unknown>)['block_definition_id'] === 'builtin.videoenc' &&
+      (b as Record<string, unknown>)['name'] === 'Enc PGM',
+  ) as Record<string, unknown> | undefined;
+  if (!encPgm) return;
+  const encPgmId = encPgm['id'] as string;
+  const blockIdOf = (end: unknown) => ((end as string | undefined) ?? '').split(':')[0];
+  const consumed = flow.links.some((link) => blockIdOf((link as Record<string, unknown>)['from']) === encPgmId);
+  if (consumed) return;
+  flow.blocks = flow.blocks.filter((b) => b !== encPgm);
+  flow.links = flow.links.filter((link) => blockIdOf((link as Record<string, unknown>)['to']) !== encPgmId);
 }
 
 /**
@@ -440,6 +524,10 @@ export async function activateStromFlow(
   const multiviewBitrate = typeof production.values?.multiview_bitrate === 'number' ? production.values.multiview_bitrate : undefined;
   const viewerBitrate = typeof production.values?.viewer_bitrate === 'number' ? production.values.viewer_bitrate : undefined;
   const pgmFramerate = typeof production.values?.pgm_framerate === 'string' ? production.values.pgm_framerate : undefined;
+  // One bitrate for every storage re-encode (OL-93, issue #683): each recorded
+  // input and every TAMS capture encode, program and inputs, sized from program.
+  // Program streams and the S3 program recording keep the production `bitrate`.
+  const storageEncodeKbps = storageEncodeBitrateKbps(pgmResolution, pgmFramerate);
   const multiviewResolution = typeof production.values?.multiview_resolution === 'string' ? production.values.multiview_resolution : undefined;
   const multiviewFramerate = typeof production.values?.multiview_framerate === 'string' ? production.values.multiview_framerate : undefined;
   const numAuxBuses = (() => {
@@ -806,15 +894,16 @@ export async function activateStromFlow(
     mixerBlock['properties'] = props;
   }
 
-  // Set num_channels on the audio mixer = number of audio-bearing sources.
-  // test1/test2 sources get a silent audiotestsrc below, so they count here too.
-  // num_channels is a UInt — set it to exactly the number of audio-bearing sources.
+  // Set num_channels on the audio mixer = number of audio tracks: one per
+  // audio-bearing source, or one per selected track for a source with several
+  // `audioTracks` (issue #681). test1/test2 sources get a silent audiotestsrc
+  // below, so they count here too. num_channels is a UInt.
   if (audioMixerBlock) {
-    const audioSourceCount = sortedAssignments.filter((a) => {
+    const audioTrackCount = sortedAssignments.reduce((n, a) => {
       const src = sourceMap.get(a.sourceId) ?? (VIRTUAL_SOURCES[a.sourceId] as SourceDoc | undefined);
-      return src != null;
-    }).length;
-    const numChannels = Math.max(1, audioSourceCount);
+      return src != null ? n + sourceAudioTracks(src).tracks.length : n;
+    }, 0);
+    const numChannels = Math.max(1, audioTrackCount);
     const props = (audioMixerBlock['properties'] ?? {}) as Record<string, unknown>;
     props['num_channels'] = numChannels;
     // ch{N}_aux{M}_pre is a build-time topology property — must be set here at flow
@@ -886,10 +975,14 @@ export async function activateStromFlow(
     audioMixerBlock['properties'] = props;
   }
 
-  const audioChannelByAssignment = new Map(
-    assignAudioChannels(sortedAssignments, (id) => sourceMap.get(id) ?? (VIRTUAL_SOURCES[id] as SourceDoc | undefined))
-      .map(({ assignment, channel }) => [assignment, channel]),
-  );
+  // Every audio channel of an assignment, in track order (one, unless the
+  // source selects several `audioTracks`, issue #681).
+  const audioChannelsByAssignment = new Map<ProductionSourceAssignment, AudioChannel<SourceDoc>[]>();
+  for (const c of assignAudioChannels(sortedAssignments, (id) => sourceMap.get(id) ?? (VIRTUAL_SOURCES[id] as SourceDoc | undefined))) {
+    const list = audioChannelsByAssignment.get(c.assignment) ?? [];
+    list.push(c);
+    audioChannelsByAssignment.set(c.assignment, list);
+  }
   const ROW_H = 150;        // vertical spacing between rows
   const ROW_START = 50;     // y of first input row
   const COL_ELEM = -500;    // col 1: cefsrc / videotestsrc elements
@@ -900,7 +993,11 @@ export async function activateStromFlow(
   // Maps mixerInput → time_offset block ID — returned so the WS layer can apply live changes.
   const sourceOffsetBlockIds: Record<string, string> = {};
   const sourceAudioOffsetBlockIds: Record<string, string> = {};
+  // Maps mixerInput → the audio time_offset blocks of a source's second and later tracks (issue #681).
+  const sourceAudioTrackOffsetBlockIds: Record<string, string[]> = {};
   const warnings: ActivationWarning[] = [...missingSourceWarnings];
+  // SRT inputs built with map_audio_by_pid (issue #591).
+  const audioMapInputs: AudioMapInput[] = [];
   // Maps mixerInput → builtin.media_player block ID for 'clip' sources — returned so the
   // clip cue/play control surface (#277/#278) can target the player block by mixer input.
   const clipPlayerBlockIds: Record<string, string> = {};
@@ -910,8 +1007,16 @@ export async function activateStromFlow(
   const previewTaps: Array<{ mixerInput: string; sourceId: string; padIndex: number; videoPad: string; audioPad: string }> = [];
   // The pads that feed each arriving input's time_offset blocks, by stored
   // mixerInput: where an input recorder taps the feed as it arrived (OL-32,
-  // spec §4.3). Only WHIP, SRT and EFP inputs are recordable.
-  const inputTaps = new Map<string, { video: string; audio: string; padIndex: number; y: number }>();
+  // spec §4.3). Only WHIP, SRT and EFP inputs are recordable. `audio` has one
+  // pad per audio track, in track order; `audioTracks` (the recorded tracks
+  // and their labels) only for an input with more than one (issue #682).
+  const inputTaps = new Map<string, {
+    video: string;
+    audio: string[];
+    audioTracks?: RecordingAudioTrack[];
+    padIndex: number;
+    y: number;
+  }>();
 
   for (const assignment of sortedAssignments) {
     const padMatch = /video_in_(\d+)$/.exec(assignment.mixerInput);
@@ -926,7 +1031,8 @@ export async function activateStromFlow(
 
     const source = sourceMap.get(assignment.sourceId) ?? (VIRTUAL_SOURCES[assignment.sourceId] as SourceDoc | undefined);
     if (!source) continue;
-    const audioChannel = audioChannelByAssignment.get(assignment)!;
+    const audioChannels = audioChannelsByAssignment.get(assignment)!;
+    const audioChannel = audioChannels[0].channel;
 
     const yPos = ROW_START + stromPad * ROW_H;
     const inputId = `b-input-${padIndex}-${endpointSuffix}`;
@@ -1108,7 +1214,7 @@ export async function activateStromFlow(
         position: { x: COL_INPUT, y: yPos },
       });
       flow.links.push({ from: `${inputId}:video_out`, to: `${offsetId}:in` });
-      inputTaps.set(assignment.mixerInput, { video: `${inputId}:video_out`, audio: `${inputId}:audio_out`, padIndex, y: yPos });
+      inputTaps.set(assignment.mixerInput, { video: `${inputId}:video_out`, audio: [`${inputId}:audio_out`], padIndex, y: yPos });
       const audioOffsetIdWhip = `b-audio-offset-${padIndex}-${endpointSuffix}`;
       flow.blocks.push({
         id: audioOffsetIdWhip,
@@ -1137,34 +1243,51 @@ export async function activateStromFlow(
       }
     } else {
       // srt → builtin.mpegtssrt_input, efp → builtin.efpsrt_input
-      // Audio-stream selection (spec §5.3/§5.4, ADR-010): an srt source with
-      // 0 < k <= 7 on a Strom that maps audio_out_<k> by PID order
-      // (map_audio_by_pid, strom#1081) gets k + 1 audio outputs with audio_out_<k>
-      // selected. Every other k > 0 is clamped to the first stream — the block
-      // and links stay byte-identical to k = 0 — and the operator gets a warning
-      // on this input. Strom's block list is only read when it can matter.
-      const k = source.audioStreamIndex ?? 0;
-      const capability = source.streamType === 'srt' && k > 0 && k <= MAX_APPLIED_AUDIO_STREAM_INDEX
+      // Audio-stream selection (spec §5.3/§5.4, ADR-010) and multi-track audio
+      // (issue #681): every selected track (`audioTracks`, else the single
+      // `audioStreamIndex`) is resolved on its own. A track 0 < k <= 7 on an
+      // srt source, on a Strom that maps audio_out_<k> by PID order
+      // (map_audio_by_pid, strom#1081), uses audio_out_<k>; every other k > 0 is
+      // clamped to the first stream and the operator gets a warning on this
+      // input naming the track. The input gets highest applied index + 1 audio
+      // outputs. A source without `audioTracks` builds byte-identically to
+      // before. Strom's block list is only read when it can matter.
+      const { tracks } = sourceAudioTracks(source);
+      const capability = source.streamType === 'srt' && tracks.some((t) => t.track > 0 && t.track <= MAX_APPLIED_AUDIO_STREAM_INDEX)
         ? stromMapsAudioByPid(await getStromBlocks())
         : false;
-      const notApplied = audioStreamNotAppliedReason(source.streamType, source.audioStreamIndex, capability);
-      if (notApplied) {
-        const requestedIndex = source.audioStreamIndex ?? 0;
-        const label = `${source.name} (${source.streamType === 'efp' ? 'EFP' : 'SRT'})`;
-        warnings.push({
-          type: 'audio-stream-not-applied',
+      const label = `${source.name} (${source.streamType === 'efp' ? 'EFP' : 'SRT'})`;
+      // The stream each track position actually uses.
+      const appliedStreams = tracks.map((t) => {
+        const notApplied = audioStreamNotAppliedReason(source.streamType, t.track, capability);
+        if (notApplied) {
+          warnings.push({
+            type: 'audio-stream-not-applied',
+            sourceId: assignment.sourceId,
+            mixerInput: assignment.mixerInput,
+            requestedIndex: t.track,
+            appliedIndex: 0,
+            reason: notApplied,
+            message:
+              `${label}: audio stream ${t.track + 1}${t.label ? ` (${t.label})` : ''} was not applied, using stream 1. ` +
+              AUDIO_STREAM_REASON_TEXT[notApplied],
+          });
+        }
+        return t.track > 0 && !notApplied ? t.track : 0;
+      });
+      const highestStream = Math.max(...appliedStreams);
+      if (highestStream > 0) {
+        audioMapInputs.push({
+          blockId: inputId,
           sourceId: assignment.sourceId,
           mixerInput: assignment.mixerInput,
-          requestedIndex,
-          appliedIndex: 0,
-          reason: notApplied,
-          message:
-            `${label}: audio stream ${requestedIndex + 1} was not applied, using stream 1. ` +
-            AUDIO_STREAM_REASON_TEXT[notApplied],
+          label,
+          tracks: tracks
+            .filter((_, i) => appliedStreams[i]! > 0)
+            .map((t) => (t.label ? { index: t.track, label: t.label } : { index: t.track })),
         });
       }
-      const selectedAudio = k > 0 && !notApplied ? k : 0;
-      const audioPad = `${inputId}:audio_out_${selectedAudio}`;
+      const audioPad = `${inputId}:audio_out_${appliedStreams[0]}`;
       flow.blocks.push({
         id: inputId,
         block_definition_id: source.streamType === 'efp' ? 'builtin.efpsrt_input' : 'builtin.mpegtssrt_input',
@@ -1172,25 +1295,29 @@ export async function activateStromFlow(
         properties: {
           srt_uri: source.address || 'srt://127.0.0.1:5005?mode=caller',
           latency: source.latency ?? 125,
-          ...(selectedAudio > 0 && { num_audio_tracks: selectedAudio + 1, map_audio_by_pid: true }),
-          // Strom 0.8.4's arrival retiming grays out decoded video in bursts of up to
-          // 2 s, every few seconds (Eyevinn/strom#1325). Off, tsdemux anchors once on
-          // the first packet, which can stamp a feed ahead after a stale start
-          // (Eyevinn/strom#813). A Strom without the property ignores it.
-          ...(source.streamType !== 'efp' && { arrival_retiming: false }),
+          ...(highestStream > 0 && { num_audio_tracks: highestStream + 1, map_audio_by_pid: true }),
         },
         position: { x: COL_INPUT, y: yPos },
       });
       flow.links.push({ from: `${inputId}:video_out`, to: `${offsetId}:in` });
-      inputTaps.set(assignment.mixerInput, { video: `${inputId}:video_out`, audio: audioPad, padIndex, y: yPos });
+      // Input recording carries every selected track, each from the stream the
+      // mixer actually gets (issue #682); the commentator preview the first.
+      inputTaps.set(assignment.mixerInput, {
+        video: `${inputId}:video_out`,
+        audio: appliedStreams.map((k) => `${inputId}:audio_out_${k}`),
+        ...(tracks.length > 1 ? { audioTracks: tracks.map((t, i) => ({ index: i, label: audioTrackLabel(t) })) } : {}),
+        padIndex,
+        y: yPos,
+      });
       // The preview carries the same (selected) audio stream the mixer gets, before its offset.
       if (assignment.commentatorPreview && PREVIEW_STREAM_TYPES.has(source.streamType)) {
         previewTaps.push({ mixerInput: assignment.mixerInput, sourceId: assignment.sourceId, padIndex, videoPad: `${inputId}:video_out`, audioPad });
       }
-      // Every audio output Strom creates must be linked exactly once (spec §5.3
+      // Every audio output Strom creates must be linked at least once (spec §5.3
       // rule 1, the group_out_N precedent): drain the unselected ones. async:
       // false so a drain that never gets a buffer cannot hold up preroll.
-      for (let j = 0; j < selectedAudio; j++) {
+      for (let j = 0; j < highestStream; j++) {
+        if (appliedStreams.includes(j)) continue;
         const drainId = `e-audio-drain-${padIndex}-${j}-${endpointSuffix}`;
         flow.elements.push({
           id: drainId,
@@ -1200,27 +1327,37 @@ export async function activateStromFlow(
         } as unknown as typeof flow.elements[number]);
         flow.links.push({ from: `${inputId}:audio_out_${j}`, to: `${drainId}:sink` });
       }
-      // Audio goes via the delay block to both vision mixer and audio mixer so
-      // operators can trim lipsync and vision mixer audio stays in sync.
-      const audioOffsetId = `b-audio-offset-${padIndex}-${endpointSuffix}`;
-      flow.blocks.push({
-        id: audioOffsetId,
-        block_definition_id: 'builtin.time_offset',
-        name: `Offset A${padIndex}`,
-        properties: { offset_ms: 0.0 },
-        position: { x: COL_OFFSET, y: yPos + 80 },
-      });
-      sourceAudioOffsetBlockIds[assignment.mixerInput] = audioOffsetId;
-      flow.links.push({ from: audioPad, to: `${audioOffsetId}:in` });
-      flow.links.push({ from: `${audioOffsetId}:out`, to: `${mixerBlockId}:audio_in_${stromPad}` });
-      if (audioMixerBlock && audioMixerBlockId) {
-        flow.links.push({ from: `${audioOffsetId}:out`, to: `${audioMixerBlockId}:input_${audioChannel + 1}` });
-        if (source.name) {
-          const props = (audioMixerBlock['properties'] ?? {}) as Record<string, unknown>;
-          props[`ch${audioChannel + 1}_label`] = source.name;
-          audioMixerBlock['properties'] = props;
+      // Each track goes via its own delay block to its own audio mixer channel,
+      // so operators can trim lipsync (one offset per source, applied to every
+      // track's block). The vision mixer's single audio_in pad gets the first
+      // track. The first track keeps the pre-#681 block id and name.
+      audioChannels.forEach((ch, p) => {
+        const trackOffsetId = p === 0
+          ? `b-audio-offset-${padIndex}-${endpointSuffix}`
+          : `b-audio-offset-${padIndex}-t${p}-${endpointSuffix}`;
+        flow.blocks.push({
+          id: trackOffsetId,
+          block_definition_id: 'builtin.time_offset',
+          name: p === 0 ? `Offset A${padIndex}` : `Offset A${padIndex}.${p}`,
+          properties: { offset_ms: 0.0 },
+          position: { x: COL_OFFSET, y: yPos + 80 + 40 * p },
+        });
+        flow.links.push({ from: `${inputId}:audio_out_${appliedStreams[p]}`, to: `${trackOffsetId}:in` });
+        if (p === 0) {
+          sourceAudioOffsetBlockIds[assignment.mixerInput] = trackOffsetId;
+          flow.links.push({ from: `${trackOffsetId}:out`, to: `${mixerBlockId}:audio_in_${stromPad}` });
+        } else {
+          (sourceAudioTrackOffsetBlockIds[assignment.mixerInput] ??= []).push(trackOffsetId);
         }
-      }
+        if (audioMixerBlock && audioMixerBlockId) {
+          flow.links.push({ from: `${trackOffsetId}:out`, to: `${audioMixerBlockId}:input_${ch.channel + 1}` });
+          if (source.name) {
+            const props = (audioMixerBlock['properties'] ?? {}) as Record<string, unknown>;
+            props[`ch${ch.channel + 1}_label`] = audioChannelLabel(source.name, ch);
+            audioMixerBlock['properties'] = props;
+          }
+        }
+      });
     }
   }
 
@@ -1340,6 +1477,10 @@ export async function activateStromFlow(
   let recorderOutputId: string | undefined;
   let recorderOutputDir: string | undefined;
   let outputBlockIndex = 0;
+  // Block/element id → output part(s) (issue #701, spec §4.1).
+  const outputBlocks: Record<string, OutputBlockRef[]> = {};
+  // Output id slugs used in this flow: a repeat gets a suffix (spec §4.1 slug collision guard).
+  const usedSlugs = new Set<string>();
   if (outputDocs && outputDocs.length > 0) {
     for (const storedOutputDoc of outputDocs) {
       // SRT output URLs are stored with the passphrase encrypted (encv1:…, issue
@@ -1351,8 +1492,21 @@ export async function activateStromFlow(
       // Sanitize the output doc ID for use in block/endpoint IDs: strip non-alphanumeric chars,
       // take the last 8 chars. This matters for '__whep__' (virtual) which contains underscores
       // that Strom may reject in endpoint_id.
-      const idSlug = outputDoc._id.replace(/[^a-z0-9]/gi, '').slice(-8) || 'out';
+      // Two outputs whose ids end in the same 8 alphanumerics would get the same
+      // block id: the repeat gets `-<outputBlockIndex>` appended (issue #701).
+      const baseSlug = outputDoc._id.replace(/[^a-z0-9]/gi, '').slice(-8) || 'out';
+      let idSlug = baseSlug;
+      for (let n = outputBlockIndex; usedSlugs.has(idSlug); n++) idSlug = `${baseSlug}-${n}`;
+      usedSlugs.add(idSlug);
       const blockId = `b-out-${idSlug}-${endpointSuffix}`;
+      const outputRef: OutputBlockRef = {
+        outputId: outputDoc._id,
+        outputType: outputDoc.outputType,
+        outputName: outputDoc._id === '__whep__' ? VIRTUAL_WHEP_OUTPUT_NAME : outputDoc.name,
+        mixerInput: null,
+        sourceId: null,
+        sourceName: null,
+      };
       if (outputDoc.outputType === 'recording') {
         // VOD recording: emit a single recorder block that writes local
         // segments in Strom. open-live uploads them to object storage while
@@ -1402,6 +1556,7 @@ export async function activateStromFlow(
           });
           if (pgmFeedPad) flow.links.push({ from: pgmFeedPad, to: `${blockId}:video_in_0` });
           if (mainAudioSource) flow.links.push({ from: mainAudioSource, to: `${blockId}:audio_in_0` });
+          addOutputBlock(outputBlocks, blockId, outputRef);
           recorderBlockId = blockId;
           recorderType = 'liverecorder';
           recorderOutputId = outputDoc._id;
@@ -1445,7 +1600,9 @@ export async function activateStromFlow(
           });
           flow.links.push({ from: mainAudioSource, to: `${audioEncId}:audio_in` });
           flow.links.push({ from: `${audioEncId}:encoded_out`, to: `${blockId}:audio_in_0` });
+          addOutputBlock(outputBlocks, audioEncId, outputRef);
         }
+        addOutputBlock(outputBlocks, blockId, outputRef);
         recorderBlockId = blockId;
         recorderType = 'recorder';
         recorderOutputId = outputDoc._id;
@@ -1482,6 +1639,7 @@ export async function activateStromFlow(
           }
         }
         whepOutputEntries.push({ outputId: outputDoc._id, endpointId });
+        addOutputBlock(outputBlocks, blockId, outputRef);
         outputBlockIndex++;
       } else if (outputDoc.outputType === 'rtmp') {
         // RTMP multi-destination (spec: rtmp-multi-destination.md, ADR-004).
@@ -1510,6 +1668,7 @@ export async function activateStromFlow(
         outputBlockIndex++;
         if (pgmFeedPad) flow.links.push({ from: pgmFeedPad, to: `${blockId}:video_in` });
         if (mainAudioSource) flow.links.push({ from: mainAudioSource, to: `${blockId}:audio_in` });
+        addOutputBlock(outputBlocks, blockId, outputRef);
       } else if (outputDoc.outputType === 'tams') {
         // A tams output is not an output block on the program feed: its TAMS
         // blocks are built from the output's settings and the assignment's
@@ -1534,6 +1693,7 @@ export async function activateStromFlow(
         outputBlockIndex++;
         if (pgmFeedPad) flow.links.push({ from: pgmFeedPad, to: `${blockId}:video_in` });
         if (mainAudioSource) flow.links.push({ from: mainAudioSource, to: `${blockId}:audio_in_0` });
+        addOutputBlock(outputBlocks, blockId, outputRef);
       }
     }
   }
@@ -1552,6 +1712,8 @@ export async function activateStromFlow(
   // capsfilter is needed (#588, which removed the #569 workaround). On an
   // older GPU Strom the input files come out audio-only.
   const inputRecorders: ActiveInputRecording[] = [];
+  // The recording output the input recordings belong to (issue #701).
+  const recordingOutputDoc = recorderOutputId ? outputDocs?.find((o) => o._id === recorderOutputId) : undefined;
   {
     const plan = planInputRecordings(
       liveAssignments,
@@ -1590,7 +1752,7 @@ export async function activateStromFlow(
           name: `Record ${assignment.mixerInput} video encoder`,
           // A 60-frame GOP (2 s at the 30 fps browsers send): browser H.264 has
           // irregular keyframes and Strom's WHIP bridge cannot ask for one.
-          properties: { codec: 'h264', bitrate: config.recordingInputVideoBitrateKbps, keyframe_interval: 60 },
+          properties: { codec: 'h264', bitrate: storageEncodeKbps, keyframe_interval: 60 },
           position: { x: COL_INREC, y: tap.y },
         },
         {
@@ -1602,7 +1764,7 @@ export async function activateStromFlow(
             filename_prefix: inputRecordingPrefix(production._id, assignment.mixerInput),
             ...segmentProps,
             num_video_tracks: 1,
-            num_audio_tracks: 1,
+            num_audio_tracks: tap.audio.length,
           },
           position: { x: COL_INREC + 200, y: tap.y },
         },
@@ -1611,17 +1773,43 @@ export async function activateStromFlow(
         { from: tap.video, to: `${vqId}:sink` },
         { from: `${vqId}:src`, to: `${vencId}:video_in` },
         { from: `${vencId}:encoded_out`, to: `${recId}:video_in_0` },
-        { from: tap.audio, to: `${aqId}:sink` },
+        { from: tap.audio[0]!, to: `${aqId}:sink` },
         { from: `${aqId}:src`, to: `${recId}:audio_in_0` },
       );
+      // A multi-track input (issue #682): each further track through its own
+      // leaky queue into its own recorder track, so one stalled track drops
+      // from the file rather than back-pressuring the mixers.
+      const trackQueueIds: string[] = [];
+      for (let p = 1; p < tap.audio.length; p++) {
+        const trackQueueId = `e-inrec-aq-${n}-t${p}-${endpointSuffix}`;
+        trackQueueIds.push(trackQueueId);
+        flow.elements.push({ id: trackQueueId, element_type: 'queue', properties: { ...leakyQueue }, position: [COL_INREC - 200, tap.y + 60 + 40 * p] });
+        flow.links.push(
+          { from: tap.audio[p]!, to: `${trackQueueId}:sink` },
+          { from: `${trackQueueId}:src`, to: `${recId}:audio_in_${p}` },
+        );
+      }
       const source = sourceMap.get(assignment.sourceId) ?? (VIRTUAL_SOURCES[assignment.sourceId] as SourceDoc | undefined);
+      const sourceName = multiviewLabels.get(assignment.mixerInput) ?? source?.name ?? assignment.mixerInput;
+      if (recordingOutputDoc) {
+        const inputRef: OutputBlockRef = {
+          outputId: recordingOutputDoc._id,
+          outputType: recordingOutputDoc.outputType,
+          outputName: recordingOutputDoc.name,
+          mixerInput: assignment.mixerInput,
+          sourceId: assignment.sourceId,
+          sourceName,
+        };
+        for (const id of [vqId, aqId, ...trackQueueIds, vencId, recId]) addOutputBlock(outputBlocks, id, inputRef);
+      }
       inputRecorders.push({
         mixerInput: assignment.mixerInput,
         sourceId: assignment.sourceId,
-        sourceName: multiviewLabels.get(assignment.mixerInput) ?? source?.name ?? assignment.mixerInput,
+        sourceName,
         streamType,
         recorderBlockId: recId,
         outputDir,
+        ...(tap.audioTracks ? { audioTracks: tap.audioTracks } : {}),
       });
     }
   }
@@ -1685,6 +1873,11 @@ export async function activateStromFlow(
     previewWhepEntries.push({ mixerInput: tap.mixerInput, sourceId: tap.sourceId, endpointId });
     outputBlockIndex++;
   }
+
+  // All outputs are wired: drop Enc PGM if none of them feeds from it (#684).
+  dropUnusedEncPgm(flow);
+  // ...and map the shared encoders to the output parts they feed (issue #701).
+  mapSharedEncoders(flow, outputBlocks);
 
   // Fast return feeds (`returnFeed.lowLatency`): tap every audio channel's
   // direct out into a bridge here; the mix-minus and its WHEP outputs run in a
@@ -1785,6 +1978,8 @@ export async function activateStromFlow(
   // from that assignment's `feeds`; read only when one is assigned and asks
   // for something.
   let tamsParts: TamsFlowParts | null = null;
+  // Each captured input's name (multiview label), for its output part (issue #701).
+  const tamsInputNames = new Map<string, string>();
   let tamsConnection: TamsBlockConnection | null = null;
   let tamsConnectionId: string | null = null;
   const tamsOutput = selectTamsOutput(production, outputDocs);
@@ -1824,6 +2019,17 @@ export async function activateStromFlow(
         const inputs = selection.selected.map((a) => {
           const source = sourceMap.get(a.sourceId) ?? (VIRTUAL_SOURCES[a.sourceId] as SourceDoc | undefined);
           const audioOffset = sourceAudioOffsetBlockIds[a.mixerInput];
+          // A multi-track input (issue #682): every track after its own
+          // time_offset block, the first track's block first, with its label.
+          const trackOffsets = sourceAudioTrackOffsetBlockIds[a.mixerInput] ?? [];
+          const tracks = source ? sourceAudioTracks(source).tracks : [];
+          const audioTracks = audioOffset && trackOffsets.length > 0 && tracks.length === trackOffsets.length + 1
+            ? [audioOffset, ...trackOffsets].map((id, p) => ({
+              pad: `${id}:out`,
+              stream: tracks[p]!.track,
+              ...(tracks[p]!.label !== undefined ? { label: tracks[p]!.label } : {}),
+            }))
+            : undefined;
           return {
             mixerInput: a.mixerInput,
             sourceId: a.sourceId,
@@ -1831,8 +2037,10 @@ export async function activateStromFlow(
             name: multiviewLabels.get(a.mixerInput) ?? source?.name ?? a.mixerInput,
             videoPad: `${sourceOffsetBlockIds[a.mixerInput]}:out`,
             audioPad: audioOffset ? `${audioOffset}:out` : null,
+            ...(audioTracks ? { audioTracks } : {}),
           };
         });
+        for (const inp of inputs) tamsInputNames.set(inp.mixerInput, inp.name);
         if (program || inputs.length > 0) {
           tamsConnection = resolved.connection;
           tamsConnectionId = resolved.connectionId;
@@ -1842,8 +2050,7 @@ export async function activateStromFlow(
             endpointSuffix,
             segmentMs: tamsSettings.segmentMs,
             retentionS: tamsSettings.retentionS,
-            container: tamsSettings.container,
-            videoBitrateKbps: tamsSettings.videoBitrateKbps,
+            videoBitrateKbps: storageEncodeKbps,
             connection: resolved.connection,
             ...(pgmFramerate !== undefined ? { pgmFramerate } : {}),
             program,
@@ -1876,7 +2083,7 @@ export async function activateStromFlow(
   // POST /api/flows takes the full Flow struct. The server requires 'id' in the
   // body but overwrites it with a new UUID — always use created.flow.id for
   // all subsequent calls.
-  const createFlow = async (withTams: boolean): Promise<{ id: string; name: string; topology: Record<string, unknown> }> => {
+  const createFlow = async (withTams: boolean): Promise<{ id: string; topology: Record<string, unknown> }> => {
     const parts = withTams ? tamsParts : null;
     const topology = {
       elements: parts ? [...flow.elements, ...parts.elements] : flow.elements,
@@ -1909,12 +2116,11 @@ export async function activateStromFlow(
       throw err;
     }
     void assignPortsToFlow(portLog, created.flow.id, boundPorts);
-    return { id: created.flow.id, name: flowName, topology };
+    return { id: created.flow.id, topology };
   };
 
   const first = await createFlow(tamsParts !== null);
   let flowId = first.id;
-  let programFlowName = first.name;
 
   // Spec §4.6 step 1: an osc capture needs the instance PAT registered on
   // Strom under this flow id before the flow starts. The key is recorded in
@@ -1972,9 +2178,7 @@ export async function activateStromFlow(
     let retryFlowId: string | undefined;
     try {
       // No PAT push for the fallback flow: it has no TAMS block (consult req. 7).
-      const retry = await createFlow(false);
-      retryFlowId = retry.id;
-      programFlowName = retry.name;
+      retryFlowId = (await createFlow(false)).id;
       await strom.flows.start(retryFlowId);
     } catch (retryErr) {
       console.error('[flow-generator] Flow start without TAMS capture failed too', {
@@ -2000,6 +2204,22 @@ export async function activateStromFlow(
     });
   }
 
+  // Every id of each TAMS flow in the running flow → that flow's output part
+  // (issue #701). None when the §4.6 fallback dropped the TAMS blocks.
+  if (tamsParts && tamsOutput) {
+    tamsParts.flows.forEach((f, i) => {
+      const ref: OutputBlockRef = {
+        outputId: tamsOutput.output._id,
+        outputType: tamsOutput.output.outputType,
+        outputName: tamsOutput.output.name,
+        mixerInput: f.mixerInput,
+        sourceId: f.sourceId,
+        sourceName: f.mixerInput !== null ? tamsInputNames.get(f.mixerInput) ?? null : null,
+      };
+      for (const id of tamsParts!.flowIds[i] ?? []) addOutputBlock(outputBlocks, id, ref);
+    });
+  }
+
   const tamsCaptureRun: TamsCaptureRun | undefined = tamsParts && tamsConnectionId && tamsOutput
     ? {
         outputId: tamsOutput.output._id,
@@ -2011,7 +2231,7 @@ export async function activateStromFlow(
     : undefined;
 
   const fastFeedRouter = fastPlan
-    ? await startConversationFlow(strom, flowId, `${programFlowName}-conv`, fastPlan, clockType)
+    ? await startConversationFlow(strom, flowId, `${production.name}-${flowId.slice(0, 8)}-conv`, fastPlan, clockType)
     : undefined;
 
   return {
@@ -2029,6 +2249,7 @@ export async function activateStromFlow(
     warnings,
     sourceOffsetBlockIds,
     sourceAudioOffsetBlockIds,
+    sourceAudioTrackOffsetBlockIds,
     clipPlayerBlockIds,
     returnBuses: returnBuses.map((rb) => ({
       mixerInput: rb.assignment.mixerInput,
@@ -2041,6 +2262,8 @@ export async function activateStromFlow(
     mixerInputMap,
     ...(tamsCaptureRun ? { tamsCaptureRun } : {}),
     ...(tamsKeyRecorded ? { tamsCredentialKey: flowId } : {}),
+    ...(audioMapInputs.length > 0 ? { audioMapInputs } : {}),
+    outputBlocks,
     fastWhepEntries: fastFeedRouter ? fastPlan!.entries : [],
     ...(fastFeedRouter && { fastFeedRouter }),
   };

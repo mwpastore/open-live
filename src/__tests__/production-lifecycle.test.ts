@@ -382,7 +382,7 @@ describe('startup reconcile — flow gone: active → ended, activating → inac
   });
 
   it('does not touch a production whose flow is still live', async () => {
-    mockStromFlowsList.mockResolvedValue({ flows: [{ id: 'flow-live' }] });
+    mockStromFlowsList.mockResolvedValue({ flows: [{ id: 'flow-live', running: true }] });
     mockFind.mockResolvedValue({
       docs: [makeProductionDoc({ status: 'active', stromFlowId: 'flow-live' })],
     });

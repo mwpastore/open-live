@@ -19,6 +19,7 @@ vi.mock('../db/index.js', () => ({
   getOutputsDb: () => ({ get: vi.fn().mockResolvedValue({ _id: 'output-rec', outputType: 'recording' }), insert: vi.fn(), find: vi.fn(), destroy: vi.fn() }),
   getSourcesDb: () => ({ get: vi.fn(), insert: vi.fn(), find: vi.fn().mockResolvedValue({ docs: [] }), destroy: vi.fn() }),
   getRecordingsDb: () => ({ insert: mockRecordingInsert }),
+  getRecordingUploadJobsDb: () => ({ insert: vi.fn().mockResolvedValue({ ok: true, rev: '1-j' }), destroy: vi.fn().mockResolvedValue({ ok: true }) }),
   getGuestInvitesDb: () => ({ find: vi.fn().mockResolvedValue({ docs: [] }), get: vi.fn(), destroy: vi.fn() }),
   getGuestSessionsDb: () => ({ find: vi.fn().mockResolvedValue({ docs: [] }), insert: vi.fn() }),
   connectDb: vi.fn().mockResolvedValue(undefined),
@@ -49,7 +50,7 @@ vi.mock('../lib/flow-generator.js', () => ({
   deactivateStromFlow: vi.fn(async () => { calls.push('deactivateStromFlow'); }),
 }));
 
-const listings: Record<string, Array<{ name: string; path: string; is_dir: boolean }>> = {};
+const listings: Record<string, Array<{ name: string; path: string; is_directory: boolean }>> = {};
 /** Directories whose next listing fails. */
 const failNextList = new Set<string>();
 const mockDeleteFile = vi.fn();
@@ -78,6 +79,8 @@ import { buildServer } from '../server.js';
 import { config } from '../config.js';
 import { setRecorderSocketFactory, resetRecorderEvents, type RecorderSocketHandlers } from '../services/strom-recorder-events.js';
 import { startLiveRecordingUpload, resetLiveRecordingUploads } from '../services/live-recording-upload.js';
+import { setSplitBeforeStopMaxMsForTests } from '../routes/productions.js';
+import { resetRecordingUploadJobsForTests, waitForRecordingUploadJobs } from '../services/recording-upload-job.js';
 
 const STORAGE = {
   minioEndpoint: 'http://minio.local:9000',
@@ -97,7 +100,7 @@ const IN1_FILE = `${PROD}_video_in_1_20261101_180000_00000.mp4`;
 const IN3_FILE = `${PROD}_video_in_3_20261031_120000_00004.mp4`; // leftover of an earlier activation
 
 function file(dir: string, name: string) {
-  return { name, path: `${dir}/${name}`, is_dir: false };
+  return { name, path: `${dir}/${name}`, is_directory: false };
 }
 
 function prod(recorderType: 'liverecorder' | 'recorder' = 'liverecorder') {
@@ -122,15 +125,16 @@ function prod(recorderType: 'liverecorder' | 'recorder' = 'liverecorder') {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  setSplitBeforeStopMaxMsForTests(0);
   calls.length = 0;
   broadcasts.length = 0;
   failNextList.clear();
   setStorage(STORAGE);
   for (const k of Object.keys(listings)) delete listings[k];
   listings[`recordings/${PROD}`] = [
-    { name: 'video_in_3', path: `recordings/${PROD}/video_in_3`, is_dir: true },
-    { name: 'video_in_1', path: `recordings/${PROD}/video_in_1`, is_dir: true },
-    { name: 'not-an-input', path: `recordings/${PROD}/not-an-input`, is_dir: true },
+    { name: 'video_in_3', path: `recordings/${PROD}/video_in_3`, is_directory: true },
+    { name: 'video_in_1', path: `recordings/${PROD}/video_in_1`, is_directory: true },
+    { name: 'not-an-input', path: `recordings/${PROD}/not-an-input`, is_directory: true },
     file(`recordings/${PROD}`, PGM_FILE),
   ];
   listings[`recordings/${PROD}/video_in_1`] = [file(`recordings/${PROD}/video_in_1`, IN1_FILE)];
@@ -145,6 +149,8 @@ beforeEach(() => {
   }));
 });
 afterEach(() => {
+  setSplitBeforeStopMaxMsForTests(undefined);
+  resetRecordingUploadJobsForTests();
   setStorage({});
   vi.unstubAllGlobals();
   resetLiveRecordingUploads();
@@ -155,14 +161,22 @@ afterEach(() => {
 async function deactivate(): Promise<number> {
   const app = await buildServer();
   const res = await app.inject({ method: 'POST', url: `/api/v1/productions/${PROD}/deactivate` });
+  await waitForRecordingUploadJobs();
   return res.statusCode;
+}
+
+/** The production docs written: the ended doc, then the upload outcome. */
+const writtenProductions = () => mockInsert.mock.calls.map((c) => c[0] as Record<string, unknown>).filter((d) => d['_id'] === PROD);
+/** Reads see the last write, so the background job sees the production ended. */
+function serve(doc: Record<string, unknown>): void {
+  mockGet.mockImplementation(async () => writtenProductions().at(-1) ?? doc);
 }
 
 const registered = () => mockRecordingInsert.mock.calls.map((c) => c[0] as Record<string, unknown>);
 
 describe('deactivate with input recordings (spec §5.4)', () => {
-  it('stops the flow, then sweeps every input directory by pad number, then program', async () => {
-    mockGet.mockResolvedValue(prod());
+  it('stops the flow, then snapshots every input directory by pad number, then program', async () => {
+    serve(prod());
     expect(await deactivate()).toBe(200);
     expect(calls).toEqual([
       'flows.stop',
@@ -171,6 +185,10 @@ describe('deactivate with input recordings (spec §5.4)', () => {
       `list recordings/${PROD}/video_in_3`,
       `list recordings/${PROD}`,
       'deactivateStromFlow',
+      // The background job checks each directory before it uploads (OL-96 #690).
+      `list recordings/${PROD}/video_in_1`,
+      `list recordings/${PROD}/video_in_3`,
+      `list recordings/${PROD}`,
     ]);
     expect(registered().map((d) => d['key'])).toEqual([
       `${PROD}/video_in_1/${IN1_FILE}`,
@@ -223,9 +241,10 @@ describe('deactivate with input recordings (spec §5.4)', () => {
   });
 
   it('sweeps leftover input directories on the builtin.recorder path too, after split-now', async () => {
-    mockGet.mockResolvedValue(prod('recorder'));
+    serve(prod('recorder'));
     expect(await deactivate()).toBe(200);
-    expect(calls[0]).toBe('splitNow');
+    expect(calls.indexOf('splitNow')).toBeGreaterThanOrEqual(0);
+    expect(calls.indexOf('splitNow')).toBeLessThan(calls.indexOf('flows.stop'));
     expect(registered().map((d) => d['key'])).toEqual([
       `${PROD}/video_in_1/${IN1_FILE}`,
       `${PROD}/video_in_3/${IN3_FILE}`,
@@ -234,11 +253,11 @@ describe('deactivate with input recordings (spec §5.4)', () => {
   });
 
   it('totals program and input files in lastRecordingUpload and clears inputRecordings', async () => {
-    mockGet.mockResolvedValue(prod());
+    serve(prod());
     await deactivate();
-    const written = mockInsert.mock.calls.map((c) => c[0] as Record<string, unknown>).find((d) => d['_id'] === PROD)!;
-    expect(written['inputRecordings']).toBeUndefined();
-    expect(written['lastRecordingUpload']).toMatchObject({ uploaded: 3, failed: [] });
+    const [ended, outcome] = writtenProductions();
+    expect(ended!['inputRecordings']).toBeUndefined();
+    expect(outcome!['lastRecordingUpload']).toMatchObject({ uploaded: 3, failed: [] });
   });
 
   it('broadcasts RECORDING_STATE with nothing recording before PRODUCTION_DEACTIVATED', async () => {
@@ -254,5 +273,89 @@ describe('deactivate with input recordings (spec §5.4)', () => {
     failNextList.add(`recordings/${PROD}`);
     expect(await deactivate()).toBe(200);
     expect(registered().map((d) => d['key'])).toContain(`${PROD}/video_in_1/${IN1_FILE}`);
+  });
+});
+
+/**
+ * OL-97 (#691): listings shaped exactly like Strom v0.8.4's `GET /api/media`
+ * (`MediaFileEntry` in `types/src/api.rs`): `is_directory`, numeric `size`
+ * (0 for directories) and `modified` (epoch seconds), `mime_type` only on
+ * files. Folders must never be treated as recording files.
+ */
+describe('deactivate against a real Strom v0.8.4 listing (OL-97)', () => {
+  const IN0_FILE = `${PROD}_video_in_0_20261216_104000_00000.mp4`;
+  const IN0_FAILING = `${PROD}_video_in_0_20261216_104000_00001.mp4`;
+  const root = `recordings/${PROD}`;
+  const in0 = `${root}/video_in_0`;
+
+  /** Parsed from JSON so the fixture is the wire format, not a TS object literal. */
+  function stromListing(json: string) {
+    return (JSON.parse(json) as { entries: Array<{ name: string; path: string; is_directory: boolean }> }).entries;
+  }
+  const dirEntry = (dir: string, name: string) =>
+    `{"name":"${name}","path":"${dir}/${name}","is_directory":true,"size":0,"modified":1765881600}`;
+  const fileEntry = (dir: string, name: string) =>
+    `{"name":"${name}","path":"${dir}/${name}","is_directory":false,"size":3,"modified":1765881600,"mime_type":"video/mp4"}`;
+
+  /** Strom answers 404 for a directory on the raw file endpoint; one file's download is cut off. */
+  function stubStrom(failing?: string) {
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: { method?: string }) => {
+      if (init?.method === 'PUT') return new Response('', { status: 200 });
+      const path = decodeURIComponent(url.split('/api/media/file/')[1] ?? '');
+      if (failing && path.endsWith(`/${failing}`)) throw new TypeError('terminated');
+      const isDir = Object.values(listings).flat().some((e) => e.path === path && e.is_directory);
+      if (isDir) return new Response('not found', { status: 404 });
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+    }));
+  }
+
+  /** The background job's outcome write (OL-96 #690): the last production doc that carries it. */
+  const lastUpload = () =>
+    writtenProductions().filter((d) => d['lastRecordingUpload'] !== undefined).at(-1)!['lastRecordingUpload'] as {
+      uploaded: number; failed: Array<{ file: string; error: string }>;
+    };
+
+  function inputProd() {
+    const p = prod() as Record<string, unknown>;
+    p['sources'] = [{ sourceId: 'src-srt', mixerInput: 'video_in_0', record: 'transcode' }];
+    p['inputRecordings'] = [{
+      mixerInput: 'video_in_0', sourceId: 'src-srt', sourceName: 'Camera 0', streamType: 'srt',
+      recorderBlockId: 'b-inrec-0', outputDir: in0,
+    }];
+    return p;
+  }
+
+  beforeEach(() => {
+    for (const k of Object.keys(listings)) delete listings[k];
+    listings[root] = stromListing(`{"current_path":"${root}","parent_path":"recordings","entries":[${dirEntry(root, 'video_in_0')},${fileEntry(root, PGM_FILE)}]}`);
+  });
+
+  it('lists only the file that failed, never the input folder', async () => {
+    listings[in0] = stromListing(`{"current_path":"${in0}","parent_path":"${root}","entries":[${fileEntry(in0, IN0_FILE)},${fileEntry(in0, IN0_FAILING)}]}`);
+    stubStrom(IN0_FAILING);
+    serve(inputProd());
+    expect(await deactivate()).toBe(200);
+    const result = lastUpload();
+    expect(result.failed).toEqual([{ file: `${in0}/${IN0_FAILING}`, error: 'terminated' }]);
+    expect(result.uploaded).toBe(2);
+    // The failed file stays on Strom for the next sweep; the folder is never deleted as a file.
+    expect(mockDeleteFile.mock.calls.map((c) => c[0])).not.toContain(`${in0}/${IN0_FAILING}`);
+    expect(mockDeleteFile.mock.calls.map((c) => c[0])).not.toContain(in0);
+  });
+
+  it("sweeps a leftover input folder when the next run records only program", async () => {
+    listings[in0] = stromListing(`{"current_path":"${in0}","parent_path":"${root}","entries":[${fileEntry(in0, IN0_FAILING)}]}`);
+    stubStrom();
+    const programOnly = prod() as Record<string, unknown>;
+    programOnly['sources'] = [{ sourceId: 'src-srt', mixerInput: 'video_in_0' }];
+    delete programOnly['inputRecordings'];
+    serve(programOnly);
+    expect(await deactivate()).toBe(200);
+    expect(registered().find((d) => d['key'] === `${PROD}/video_in_0/${IN0_FAILING}`)).toMatchObject({
+      kind: 'input', mixerInput: 'video_in_0',
+    });
+    expect(mockDeleteFile.mock.calls.map((c) => c[0])).toContain(`${in0}/${IN0_FAILING}`);
+    expect(mockDeleteDirectory.mock.calls.map((c) => c[0])).toContain(in0);
+    expect(lastUpload()).toMatchObject({ uploaded: 2, failed: [] });
   });
 });

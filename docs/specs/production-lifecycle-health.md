@@ -69,6 +69,7 @@ four places today:
 | Idle-watchdog auto-deactivate (`src/services/idle-watchdog.ts`, sets `autoDeactivated: true`) | `inactive` | **`ended`** |
 | Activation failure / abort cleanup (`src/routes/productions.ts:371,507`) | `inactive` | unchanged (`inactive`) |
 | Startup reconcile: live flow gone while doc was `active`/`activating` (`src/main.ts`) | `inactive` | **`ended`** |
+| Flow health: the Strom flow stopped on its own while the doc was `active` (`src/services/flow-health.ts`, issue #697) | stayed `active` | **`ended`** (`endedReason: 'flow-error'`) |
 
 Proposed rule, stated precisely:
 
@@ -85,6 +86,33 @@ Proposed rule, stated precisely:
 
 This keeps `inactive` meaning "clean idle / never-ran-this-cycle" and gives consumers a reliable
 "the broadcast you were following has finished" signal.
+
+**A flow that stops on an error (issue #697).** Strom keeps a flow that stopped on a pipeline
+error in its flow list (with `running: false`), so the "flow gone" reconcile rule above never saw
+it and the production stayed `active` with nothing on air. `src/services/flow-health.ts` watches
+every `active` production's flow over the shared Strom event socket:
+
+- `PipelineError` for the flow: its text is kept (secrets scrubbed by value, truncated to 500
+  characters). It ends nothing on its own — a clip-branch error is shown per clip (#360) while
+  program keeps running.
+- `FlowStopped`, or `FlowStateChanged` to anything but `Playing`: confirmed with
+  `GET /api/flows/{id}` (`running !== true`, a 404 counts), then the production is ended.
+- Fallback for a dropped socket: `GET /api/flows` every 5 s (and after each socket reconnect); a
+  tracked flow with `running: false` is treated the same way. Every open client hears about it
+  within 10 s.
+
+Ending reuses the explicit deactivate's teardown (dead flow, recording upload, TAMS capture,
+intercom, guests) with `endedReason: 'flow-error'` and `endedError` (the kept `PipelineError`
+text, or "Media pipeline stopped unexpectedly"). `PRODUCTION_DEACTIVATED` carries
+`{ endedReason: 'flow-error', error }`, followed by `PRODUCTION_STATUS` (outputs `down`).
+
+Our own stops also make Strom emit `FlowStopped`, so every stop path (explicit deactivate, idle
+watchdog, production delete) stops watching the flow before it stops it, and the flow-error path
+re-checks that no deactivation is in flight and that the doc is still `active` on that flow.
+
+Startup reconcile follows the same rule: a production whose flow is listed but not running is
+never restored to `active`; one that was `active` is ended with `flow-error` through the same
+teardown.
 
 **REST surface change.** No new endpoints. The existing production GET/list and the `deactivate`
 response (`src/routes/productions.ts:726`) simply return `status: "ended"` in the cases above.
@@ -189,6 +217,9 @@ CouchDB docs via `nano`. Two doc types change, both additively.
   existing `autoDeactivated?: boolean` pattern; optionally add `endedReason?: 'deactivated' |
   'idle' | 'flow-lost'` (optional, defaulted-absent) if maintainers want a machine-readable reason
   on the doc. Marked minor; not required for the status transition itself.
+  Implemented as `endedReason?: 'deactivated' | 'idle' | 'flow-lost' | 'flow-error'`;
+  `flow-error` (issue #697) comes with `endedError?: string`, the reason shown to the operator.
+  Both are cleared on the next activation and returned on `GET /productions/:id`.
 
 **`OutputDoc`**:
 - Add optional `status?: 'healthy' | 'degraded' | 'down' | 'unknown'`. Output health is derived
@@ -257,6 +288,14 @@ requires either (a) a Strom API addition exposing per-output/per-block liveness,
 confirmation that `whepStreams()`/`FlowStatsResponse.stats` carry usable liveness we can compute
 from. Needs a maintainer/Strom-owner answer before `degraded` can be populated truthfully.
 
+> **Resolved (2026-12-17) by [`output-failure-reporting.md`](output-failure-reporting.md)
+> (issue #701, ADR-016; implemented in #703).** The per-output source is Strom's per-block
+> `PipelineError`, attributed to an output part through the `outputBlocks` map the flow generator
+> records at activation (exact block id, never the slug). An output of a running production reads
+> `degraded` while it has an `outputErrors` entry; `PRODUCTION_STATUS` and the production resource
+> carry the entries. `degraded` is not cleared on recovery (Strom sends no recovery event for a
+> `PipelineError`), only by a stop or the next activation.
+
 ## Risks
 
 - **Back-compat.** The enum widening and the new optional `Output.status` field are additive.
@@ -270,7 +309,8 @@ from. Needs a maintainer/Strom-owner answer before `degraded` can be populated t
   activations stay `inactive`.
 - **Over-claiming output health.** Because per-output health is not truthfully derivable today
   (OQ-2), populating `degraded` prematurely would report health Open Live cannot actually observe.
-  Mitigation: ship only `healthy | down | unknown` until OQ-2 is resolved.
+  Mitigation: ship only `healthy | down | unknown` until OQ-2 is resolved. (OQ-2 is now resolved
+  by `output-failure-reporting.md`; `degraded` is emitted from an attributed `PipelineError`.)
 - **Out-of-scope guardrails (from the issue).** This spec MUST NOT introduce any external
   mixer-command surface (that is #209's automation contract), and MUST NOT introduce a
   rundown/playlist/scheduling engine (that belongs to the proposed Open Playout component). Both

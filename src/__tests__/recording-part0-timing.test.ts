@@ -154,11 +154,11 @@ const inputRecorder = {
 };
 
 let socket: Handlers | undefined;
-let listings: Record<string, Array<{ name: string; path: string; is_dir: boolean; size: number }>>;
+let listings: Record<string, Array<{ name: string; path: string; is_directory: boolean; size: number }>>;
 let segmentSecs: number;
 
 function put(dir: string, stem: string, i: number): void {
-  (listings[dir] ??= []).push({ name: fileName(stem, i), path: `${dir}/${fileName(stem, i)}`, is_dir: false, size: 4000 + i });
+  (listings[dir] ??= []).push({ name: fileName(stem, i), path: `${dir}/${fileName(stem, i)}`, is_directory: false, size: 4000 + i });
 }
 
 function fileChanged(blockId: string, dir: string, stem: string, i: number, atMs?: number): void {
@@ -227,8 +227,9 @@ describe('part 0 start time of an activation (spec §6, #569 AC 3)', () => {
     await app.inject({ method: 'POST', url: `/api/v1/productions/${PROD}/activate` });
     await vi.waitFor(() => expect(productions.get(PROD)?.status).toBe('active'), { timeout: 3000 });
     expect(statusAtStart).toBe('activating');
-    // Activation's own hold is gone; the program and input sessions remain.
-    await vi.waitFor(() => expect(recorderEventSubscriberCount()).toBe(2));
+    // Activation's own hold is gone; the program and input sessions remain,
+    // plus the flow-health watch on the active flow (issue #697).
+    await vi.waitFor(() => expect(recorderEventSubscriberCount()).toBe(3));
 
     // Both recorders split: part 0 is closed and uploaded live.
     put(PGM_DIR, PGM_STEM, 1);

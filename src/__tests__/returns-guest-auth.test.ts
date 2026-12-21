@@ -72,13 +72,9 @@ const sessionsDb = {
     if (!doc) throw Object.assign(new Error('not_found'), { statusCode: 404 });
     return doc;
   }),
-  // Revision-checked like CouchDB: a write from a stale snapshot gets a 409.
   insert: vi.fn(async (doc: GuestSessionDoc) => {
-    const stored = sessionsStore.get(doc._id);
-    if (stored && stored._rev !== doc._rev) throw Object.assign(new Error('conflict'), { statusCode: 409 });
-    const rev = `${parseInt(stored?._rev ?? '0', 10) + 1}-x`;
-    sessionsStore.set(doc._id, { ...doc, _rev: rev });
-    return { ok: true, rev };
+    sessionsStore.set(doc._id, { ...doc, _rev: '1-x' });
+    return { ok: true };
   }),
   destroy: vi.fn(),
   find: vi.fn(async (q: { selector: Record<string, unknown> }) => ({
@@ -367,9 +363,8 @@ describe('Return-picture session binding under concurrent writes to the guest se
     sessionsDb.insert.mockImplementation(async (doc: GuestSessionDoc) => {
       const stored = sessionsStore.get(doc._id);
       if (stored && doc._rev !== stored._rev) throw Object.assign(new Error('conflict'), { statusCode: 409 });
-      const rev = `${revNumber(stored?._rev) + 1}-x`;
-      sessionsStore.set(doc._id, { ...doc, _rev: rev });
-      return { ok: true, rev };
+      sessionsStore.set(doc._id, { ...doc, _rev: `${revNumber(stored?._rev) + 1}-x` });
+      return { ok: true };
     });
   });
   afterEach(() => {
@@ -698,16 +693,28 @@ describe('Fast return feed (returnFeed.lowLatency)', () => {
   });
 
   it('keeps both bindings when a guest opens the picture and fast feeds at once', async () => {
-    seedWithFast();
-    const invite = await createInvite('prod-1', { mixerInput: 'video_in_0' });
-    await joinGuest(invite.id, invite.token);
-    const guest = { authorization: `Bearer ${invite.token}` };
-    const [picture, fast] = await Promise.all([postPicture('video_in_0', guest), postFast('video_in_0', guest)]);
+    // Enforce `_rev` like CouchDB: an update must carry the stored doc's current `_rev` or it gets a 409.
+    const defaultInsert = sessionsDb.insert.getMockImplementation()!;
+    sessionsDb.insert.mockImplementation(async (doc: GuestSessionDoc) => {
+      const stored = sessionsStore.get(doc._id);
+      if (stored && doc._rev !== stored._rev) throw Object.assign(new Error('conflict'), { statusCode: 409 });
+      sessionsStore.set(doc._id, { ...doc, _rev: `${Number(stored?._rev?.split('-')[0] ?? 0) + 1}-x` });
+      return { ok: true };
+    });
+    try {
+      seedWithFast();
+      const invite = await createInvite('prod-1', { mixerInput: 'video_in_0' });
+      await joinGuest(invite.id, invite.token);
+      const guest = { authorization: `Bearer ${invite.token}` };
+      const [picture, fast] = await Promise.all([postPicture('video_in_0', guest), postFast('video_in_0', guest)]);
 
-    const del = (feed: string, id: string | undefined) =>
-      app.inject({ method: 'DELETE', url: `/api/v1/productions/prod-1/returns/video_in_0/${feed}/whep/${id}`, headers: guest });
-    expect((await del('picture', picture.sessionId)).statusCode).toBe(204);
-    expect((await del('fast', fast.sessionId)).statusCode).toBe(204);
+      const del = (feed: string, id: string | undefined) =>
+        app.inject({ method: 'DELETE', url: `/api/v1/productions/prod-1/returns/video_in_0/${feed}/whep/${id}`, headers: guest });
+      expect((await del('picture', picture.sessionId)).statusCode).toBe(204);
+      expect((await del('fast', fast.sessionId)).statusCode).toBe(204);
+    } finally {
+      sessionsDb.insert.mockImplementation(defaultInsert);
+    }
   });
 
   it('retries the session binding after a write conflict', async () => {

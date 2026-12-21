@@ -14,6 +14,7 @@ import {
 } from '../db/types.js';
 import { mutateProductionDoc, IDLE_PRODUCTION_STATUSES } from './productions.js';
 import { deriveOutputStatus } from '../lib/production-health.js';
+import { outputErrorsFor } from '../services/flow-health.js';
 import { srtUrl } from '../lib/url-validation.js';
 import { encryptAddressPassphrase, decryptAddressPassphrase } from '../lib/srt-passphrase-crypto.js';
 import { encryptStreamKey } from '../lib/rtmp-credentials-crypto.js';
@@ -25,13 +26,10 @@ import { DEFAULT_CONNECTION_ID } from '../lib/storage-connection.js';
 import { isDocNotFoundError } from '../lib/db-errors.js';
 import { srtWriteErrorBody, writeWithSrtAddress } from '../services/srt-address-write.js';
 import {
-  DEFAULT_TAMS_CONTAINER,
   TAMS_RETENTION_S_MAX,
   TAMS_RETENTION_S_MIN,
   TAMS_SEGMENT_MS_MAX,
   TAMS_SEGMENT_MS_MIN,
-  TAMS_VIDEO_BITRATE_KBPS_MAX,
-  TAMS_VIDEO_BITRATE_KBPS_MIN,
   effectiveTamsOutputSettings,
   expectedDelayMs,
   tamsCaptureDefaults,
@@ -41,25 +39,30 @@ import { getTamsCapability } from '../services/strom-tams-capability.js';
 const SRT_OUTPUT_TYPES = new Set(['mpegtssrt', 'efpsrt']);
 
 /**
- * Set of output IDs that are currently live: assigned to a production that is
- * `active` with a running Strom flow. Used to derive `Output.status` (issue
- * #255). Returns `null` when the production DB is unreachable, so callers can
- * surface `unknown` rather than incorrectly reporting `down`.
+ * The outputs that are currently live: assigned to a production that is
+ * `active` with a running Strom flow, each with whether it reported a pipeline
+ * error in that run (issue #701: flow-health's `outputErrors`, in memory, no
+ * Strom call). Used to derive `Output.status` (issue #255). Returns `null`
+ * when the production DB is unreachable, so callers can surface `unknown`
+ * rather than incorrectly reporting `down`.
  */
 async function liveOutputIds(
   log: { warn: (obj: unknown, msg: string) => void },
-): Promise<Set<string> | null> {
+): Promise<Map<string, { errored: boolean }> | null> {
   try {
     // findTrusted: literal selector written here, no request data (#257)
     const result = await getDb().findTrusted({
       selector: { type: 'production', status: 'active' },
-      fields: ['stromFlowId', 'outputAssignments'],
+      fields: ['_id', 'stromFlowId', 'outputAssignments'],
       limit: 200,
     });
-    const live = new Set<string>();
+    const live = new Map<string, { errored: boolean }>();
     for (const p of result.docs as unknown as ProductionDoc[]) {
       if (!p.stromFlowId) continue; // active but no live flow → not healthy
-      for (const a of p.outputAssignments ?? []) live.add(a.outputId);
+      const errored = new Set(p._id ? outputErrorsFor(p._id).map((e) => e.outputId) : []);
+      for (const a of p.outputAssignments ?? []) {
+        live.set(a.outputId, { errored: (live.get(a.outputId)?.errored ?? false) || errored.has(a.outputId) });
+      }
     }
     return live;
   } catch (err) {
@@ -69,15 +72,16 @@ async function liveOutputIds(
 }
 
 /**
- * Derive an output's health from the live-output set (issue #255). `null` means
+ * Derive an output's health from the live-output map (issue #255). `null` means
  * the production DB was unreachable → `unknown`; otherwise membership decides
- * `healthy` vs `down`. The signal is flow-level, so all outputs of a running,
- * playing production read `healthy` uniformly.
+ * `healthy` vs `down`, and a live output with an `outputErrors` entry reads
+ * `degraded` (issue #701, spec output-failure-reporting.md §3.2).
  */
-function outputStatusFor(outputId: string, live: Set<string> | null): OutputStatus {
+function outputStatusFor(outputId: string, live: Map<string, { errored: boolean }> | null): OutputStatus {
   if (live === null) return deriveOutputStatus({ stromKnown: false, productionActive: false, flowRunning: false });
-  const isLive = live.has(outputId);
-  return deriveOutputStatus({ stromKnown: true, productionActive: isLive, flowRunning: isLive });
+  const entry = live.get(outputId);
+  const isLive = entry !== undefined;
+  return deriveOutputStatus({ stromKnown: true, productionActive: isLive, flowRunning: isLive, errored: entry?.errored ?? false });
 }
 
 /**
@@ -159,25 +163,19 @@ const tamsSettingFields = {
     .refine((v) => v === 0 || (v >= TAMS_RETENTION_S_MIN && v <= TAMS_RETENTION_S_MAX), {
       message: `retentionS must be 0 or an integer from ${TAMS_RETENTION_S_MIN} to ${TAMS_RETENTION_S_MAX}`,
     }),
-  container: z.enum(['mpegts', 'mp4']),
-  videoBitrateKbps: z.number().int().min(TAMS_VIDEO_BITRATE_KBPS_MIN).max(TAMS_VIDEO_BITRATE_KBPS_MAX),
 };
-const TAMS_SETTING_KEYS = ['segmentMs', 'retentionS', 'container', 'videoBitrateKbps'] as const;
+const TAMS_SETTING_KEYS = ['segmentMs', 'retentionS'] as const;
 
 /** Create: every field optional (absent = instance default). Unknown keys are a 400. */
 const TamsSettingsInput = z.object({
   segmentMs: tamsSettingFields.segmentMs.optional(),
   retentionS: tamsSettingFields.retentionS.optional(),
-  container: tamsSettingFields.container.optional(),
-  videoBitrateKbps: tamsSettingFields.videoBitrateKbps.optional(),
 }).strict();
 
 /** Patch: omitted keeps the stored value, `null` goes back to the instance default. */
 const TamsSettingsPatch = z.object({
   segmentMs: tamsSettingFields.segmentMs.nullable().optional(),
   retentionS: tamsSettingFields.retentionS.nullable().optional(),
-  container: tamsSettingFields.container.nullable().optional(),
-  videoBitrateKbps: tamsSettingFields.videoBitrateKbps.nullable().optional(),
 }).strict();
 type TamsSettingsPatch = z.infer<typeof TamsSettingsPatch>;
 
@@ -382,14 +380,11 @@ const outputsRoutes: FastifyPluginAsync = async (fastify) => {
       defaults: {
         segmentMs: defaults.segmentMs,
         retentionS: defaults.retentionS,
-        container: DEFAULT_TAMS_CONTAINER,
-        videoBitrateKbps: defaults.videoBitrateKbps,
         maxInputs: defaults.maxInputs,
       },
       ranges: {
         segmentMs: [TAMS_SEGMENT_MS_MIN, TAMS_SEGMENT_MS_MAX],
         retentionS: [TAMS_RETENTION_S_MIN, TAMS_RETENTION_S_MAX],
-        videoBitrateKbps: [TAMS_VIDEO_BITRATE_KBPS_MIN, TAMS_VIDEO_BITRATE_KBPS_MAX],
       },
       capability: { state: capability.state, ...(capability.reason ? { reason: capability.reason } : {}) },
     });

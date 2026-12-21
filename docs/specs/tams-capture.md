@@ -7,6 +7,13 @@ v0.8.4), Eyevinn TAMS Gateway (`eyevinn-tams-gateway`), Open Replay (follow-up).
 **Status**: Proposed, 2026-11-30. **Configuration model amended 2026-12-02 by OL-82** (Eyevinn/open-live#657,
 Eyevinn/open-live-studio#275, ADR-015 A16): see `docs/specs/tams-storage-output.md`.
 
+> **OL-93 (Eyevinn/open-live#683, 2026-12-15).** `container` and `videoBitrateKbps` are no longer
+> settings and `TAMS_VIDEO_BITRATE_KBPS` is no longer read: every TAMS Output writes `container:
+> mpegts`, and every capture encode (program and inputs) uses the storage encode rule
+> (`src/lib/storage-encode-bitrate.ts`), sized from `pgm_resolution` and `pgm_framerate`. Where this
+> spec says `videoBitrateKbps`, read "the storage encode rule's bitrate"; where it offers `mp4`,
+> read `mpegts`.
+
 > **Read this first (OL-82, ADR-015 A16).** OL-81's configuration model in this spec is replaced before
 > release: the TAMS connection becomes a storage connection of `kind: 'tams'`, the per-production
 > settings move to a new output type `tams`, and the per-source `capture` flag and `program` become
@@ -378,7 +385,7 @@ Program (when `program: true`):
 | id | type | properties | links |
 | --- | --- | --- | --- |
 | `e-tams-pgm-vq-<sfx>` | element `queue` | `leaky: downstream`, `max-size-buffers: 0`, `max-size-bytes: 0`, `max-size-time: 1000000000` | `<visionMixer>:pgm_out → sink` |
-| `b-tams-pgm-venc-<sfx>` | `builtin.videoenc`, name `Enc TAMS PGM` | `codec: h264`, `bitrate: videoBitrateKbps`, `keyframe_interval: G` | `vq:src → video_in` |
+| `b-tams-pgm-venc-<sfx>` | `builtin.videoenc`, name `Enc TAMS PGM` | `codec: h264`, `bitrate: storageEncodeBitrateKbps(pgm_resolution, pgm_framerate)` (OL-93), `keyframe_interval: G` | `vq:src → video_in` |
 | `e-tams-pgm-aq-<sfx>` | element `queue` | as above | `<audioMixer>:main_out → sink` |
 | `b-tams-pgm-aenc-<sfx>` | `builtin.audioenc`, name `TAMS PGM Audio` | `codec: aac` | `aq:src → audio_in` |
 | `b-tams-pgm-<sfx>` | `builtin.tams_output`, name `TAMS PGM` | see JSON below | `venc:encoded_out → video_in_0`, `aenc:encoded_out → audio_in_0` |
@@ -392,6 +399,20 @@ Input `n` (stored pad index), for each captured source:
 | `e-tams-aq-<n>-<sfx>` | `queue` (leaky) — only when `<b-audio-offset-n>` exists | `<b-audio-offset-n>:out → sink` |
 | `b-tams-aenc-<n>-<sfx>` | `builtin.audioenc` (`codec: aac`) — only with audio | `aq:src → audio_in` |
 | `b-tams-<n>-<sfx>` | `builtin.tams_output` `TAMS <mixerInput>` | `venc:encoded_out → video_in_0` (+ `aenc:encoded_out → audio_in_0`) |
+
+Multi-track input (OL-92, #682): an srt input whose source selects more than one audio track
+(`audioTracks`, OL-91 / #681) gets one leaky queue and one AAC encoder per track, each fed AFTER that
+track's own `time_offset` block (ADR-015 D4: what the mixer hears). Track 0 is the table's row
+(`<b-audio-offset-n>` = `sourceAudioOffsetBlockIds[mixerInput]`); track `p ≥ 1` is fed from
+`sourceAudioTrackOffsetBlockIds[mixerInput][p - 1]` (`b-audio-offset-<n>-t<p>-<sfx>`) and adds:
+
+| id | type | links |
+| --- | --- | --- |
+| `e-tams-aq-<n>-t<p>-<sfx>` | `queue` (leaky) | `<b-audio-offset-n-tp>:out → sink` |
+| `b-tams-aenc-<n>-t<p>-<sfx>` | `builtin.audioenc` `TAMS <mixerInput> audio <p + 1>` (`codec: aac`) | `aq:src → audio_in`, `encoded_out → b-tams-<n>-<sfx>:audio_in_<p>` |
+
+and the TAMS Output has `num_audio_tracks` = number of tracks and `audio_labels` = the track labels
+(rules below). An input with one track builds exactly as before.
 
 Program is the mixer's output at `pgm_resolution`; each input is captured at its own size, with no
 scaling block (ADR-015 A17, which replaces A11). Open Replay accepts cameras of different sizes.
@@ -459,8 +480,28 @@ Rules:
 - Tag names have no dot (ADR-015 A14): `openlive-production`, `openlive-role`, `openlive-source`,
   `openlive-input`, `openlive-segment_ms`. The gateway reads a dot in a `tag.<name>` filter as a
   field-path separator, so `tag.openlive.role=iso` would match nothing.
-- `audio_labels` for an input: the literal `SRC` (a fixed token; the source name is in `label` and
-  may contain commas, which `audio_labels` also splits on).
+- `audio_labels` for an input with one audio track: the literal `SRC` (a fixed token; the source
+  name is in `label` and may contain commas, which `audio_labels` also splits on). This includes a
+  source that sets a one-entry `audioTracks` list: its flow is unchanged.
+- `audio_labels` for a multi-track input (OL-92, #682): one entry per track, in track order, joined
+  with `,`, built in one place (`tamsAudioLabels`, `tams-flow.ts`; `buildTamsBlocks` is its only
+  caller) because Strom's `builtin.tams_output` refuses the whole block at build time, and the
+  flow-start fallback (§4.6) then drops TAMS capture for program and every input, when a label
+  holds a `,`, is used twice, or is reserved (`video`, `audio-<digits>`). Each entry is:
+  1. the track label (`audioTrackLabels` entry) with every `,` and every C0/C1 control character
+     (U+0000–U+001F, U+007F–U+009F) removed, then trimmed, else
+     `A<stream + 1>` (as on the mixer strip) when it is unset or nothing is left (`tamsAudioLabel`);
+  2. `A<stream + 1>` instead, when that is `video` or `audio-<digits>` (case-insensitive);
+  3. with ` (2)`, ` (3)`, … appended while an earlier entry already holds it (compared
+     case-insensitively), so the first track keeps the plain label.
+
+  Examples: `["Commentary","Commentary"]` → `Commentary,Commentary (2)`; `["A,B","AB"]` →
+  `AB,AB (2)`; streams 0 and 1 with labels `["A2",""]` → `A2,A2 (2)`; `["video","audio-3"]` on
+  streams 0 and 1 → `A1,A2`. The control characters are removed before the trim because Strom trims
+  each entry with Rust `str::trim` (Unicode `White_Space`), which also strips U+0085 (NEL) where JS
+  `trim` does not; otherwise `"video\u0085"` would escape step 2 and `["Commentary","Commentary\u0085"]`
+  step 3 here, and Strom would refuse both. Labels are only length-checked on save (≤ 64 chars), so none of these
+  can be relied on to be absent from stored sources.
 - `api_token` appears only for `static` with a token. `safeFlowProjection` already redacts block
   properties in logs; `api_token` is added to the redaction key list explicitly.
 
@@ -685,7 +726,7 @@ toasts.
 | --- | --- | --- | --- |
 | `TAMS_SEGMENT_MS` | 500 | 200 to 10 000 | Default segment length. |
 | `TAMS_RETENTION_S` | 0 | 0, or 30 to 2 592 000 | Default rolling buffer (0 = keep all). A shared dev or staging store must set a bound: with 0, Open Replay's dev store filled up after about three hours with three 720p streams (ADR-015 A13). |
-| `TAMS_VIDEO_BITRATE_KBPS` | 4000 | 500 to 50 000 | Default capture encode bitrate. |
+| ~~`TAMS_VIDEO_BITRATE_KBPS`~~ | — | — | **Removed by OL-93**: capture encodes use the storage encode rule; a set value only logs a warning. |
 | `TAMS_MAX_INPUTS` | 8 (4 before OL-89) | 0 to 16 | Max captured inputs per production (0 = program only). |
 | ~~`TAMS_CONNECTION_KEY`~~ | — | — | **Removed by OL-82**: static tokens use the storage-connection key source (`STORAGE_CONNECTION_KEY`, else the shared stored key); a set value only logs a warning (new spec §9.1). |
 | `TRUSTED_TAMS_HOSTS` | empty | comma-separated IPs/CIDRs | Private gateway hosts allowed (ADR-009 D2 matcher). |

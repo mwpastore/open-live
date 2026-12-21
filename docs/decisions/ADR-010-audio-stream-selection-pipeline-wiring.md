@@ -10,8 +10,13 @@ falls back in-block to the first stream when the k-th is missing, and is the cap
 Open Live detects in `GET /api/blocks` (Decision 2c). Implemented in
 [Eyevinn/open-live#545](https://github.com/Eyevinn/open-live/issues/545). Because the
 property is opt-in, Decision 1's "no new property" is amended: the k > 0 shape also sets
-`map_audio_by_pid: true`. The runtime `stream-not-present` signal (Decision 4) is not yet
-exposed through Strom's flows API and is a follow-up.
+`map_audio_by_pid: true`. The runtime `stream-not-present` signal (Decision 4) comes from
+Strom's `/api/ws` event `MpegTsSrtAudioMap` ([Eyevinn/strom#1397](https://github.com/Eyevinn/strom/pull/1397),
+`fac36ae6`; there is no flows-API view of it): open-live keeps the newest event per
+`(flow_id, block_id)` and, for each selected track k with `outputs[k].fallback: true`, appends one
+`audio-stream-not-applied` warning (`stream-not-present`) and sends one controller WS `ERROR`
+([Eyevinn/open-live#591](https://github.com/Eyevinn/open-live/issues/591)). A Strom without the
+event never reports it.
 
 > Supersedes **Decisions 4 and 5** of
 > [ADR-006](ADR-006-audio-stream-selection.md). ADR-006 Decisions 1–3 (persist
@@ -174,3 +179,16 @@ block today". Both rested on `docs/strom-block-config.md:50-59`, which lists onl
 - **Fail activation (or reject the PATCH) on an out-of-range index.** *Rejected*, as in
   ADR-006. The stream count is unknown at write time, and losing a whole input over its audio
   choice is the worse failure. The PM decision is to clamp and warn.
+
+## Addendum (2026-12, issue #681): several `audio_out_<k>` pads per input
+
+Multi-track audio (OL-91) reuses Decision 1 unchanged: the multi-output
+`builtin.mpegtssrt_input` with `map_audio_by_pid` already exposes every stream, so routing
+several of them is a matter of linking more than one `audio_out_<k>`. Each selected track gets
+its own `time_offset` block and its own mixer channel; `num_audio_tracks` is the highest applied
+index + 1 and unselected outputs below it are drained as before. Decisions 3 and 4 apply per
+track: EFP stays single-track, and every track that cannot be applied is clamped to
+`audio_out_0` with its own warning while the others play. The vision mixer still has one
+`audio_in_<pad>` per input and gets the first track. No new Strom primitive is needed; the
+runtime "stream not present" signal (strom#1158) remains a follow-up as for one track. Details:
+`docs/specs/audio-stream-selection.md` §9.

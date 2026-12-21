@@ -123,7 +123,58 @@ Amendment for recording end to end from Studio (issue #534). All changes are add
   deactivate. `reason` is one of `no-storage-target`, `connection-not-found`,
   `connection-no-bucket`, `auth-error` (the store rejected the key; sweep aborted) or
   `upload-error`. Files that failed stay on Strom for the next sweep. No secrets or presigned
-  URLs are stored.
+  URLs are stored. Since OL-96 (#690) the upload runs after the production has ended (see
+  "Background upload" below), so `lastRecordingUpload` is written when that upload finishes —
+  only a `no-storage-target` / `connection-*` outcome is known at once and stored with the
+  ended doc. `uploaded` counts files the live part upload had already uploaded from the
+  snapshot too.
+
+### Background upload after deactivate (OL-96, #690)
+
+Deactivate (explicit, and the idle auto-deactivate, through one shared helper) no longer waits
+for the upload:
+
+1. The live part upload (#556) is told to stop; a running pass is not waited for.
+2. The Strom flow is stopped, for both recorder types. On `builtin.recorder` a split-now comes
+   first, and open-live waits until the listing shows the next part, at most 2 s in all: Strom's
+   flow stop sets the pipeline to NULL without an EOS through the recorder's `splitmuxsink` (it
+   registers no stop drain), so the open part would otherwise never be finalised. The Live
+   Recorder finalises every open file inside the stop and gets no split.
+3. Every part file under `recordings/<id>/` and each `<mixerInput>/` directory is snapshotted.
+4. The snapshot is persisted as a `recording-upload-job` document
+   (`_id: recupload:<productionId>:<activationId>`), then the flow is deleted.
+5. Intercom and guests are torn down and the production is written `ended` (or `inactive`),
+   without `lastRecordingUpload`; the call returns.
+6. The job runs in the background. It first awaits the stopped live passes, so the two never
+   race (#556). Per file: upload → `RecordingDoc` upsert → delete from Strom, each only when the
+   step before succeeded. Input directories first, then program; a directory is removed when
+   every file in it went and the production is not `activating`/`active`. The #473 abort on the
+   first auth/permission error is kept.
+7. On completion `lastRecordingUpload` alone is written on the production (retried on a
+   revision conflict), the job document is deleted, and the claims are released.
+
+**Replacing the #366 `_rev` guard.** Ending the production always changes its `_rev`, so "the doc
+changed" can no longer mean "live again". The job only ever touches the files of its own
+snapshot, taken after the flow stopped; a reactivated flow writes new session stems, which are
+never in it. The snapshot files are also claimed in memory (seeded from pending job documents
+at startup, before the live part upload resumes): the new activation's live part upload and the
+next deactivate's snapshot skip claimed files. `uploadRecordings`' `isStillRecording` guard is
+kept for any synchronous caller.
+
+**Restart survival.** The job document holds the production and activation ids, the recorder
+type, the upload target references (`outputId`, `connectionId` — never a key), the snapshot per
+directory and mixer input, the activation's `inputRecordings`, the live session timing
+(`openedAt`/`known` per recorder, serialised), `recording.startedAt`, progress
+`{ uploaded, done[], failed[] }`, `attempts` and timestamps. Progress is written after every file.
+At startup every pending job is resumed; files already gone from Strom count as done. A job runs
+at most 3 times across restarts; then its remaining files are recorded as failed
+(`reason: upload-error`) and stay on Strom for the next deactivate's sweep.
+
+**API.** While a job runs, `GET /api/v1/productions/:id` (and the list) return a read-only
+`recordingUpload: { state: 'uploading', activationId, startedAt, total, uploaded, failed }`
+(counts; the oldest job when several run). A `RECORDING_UPLOAD` WS event is broadcast when a job
+starts (`state: 'uploading'`) and when it ends (`state: 'finished'`, with `lastRecordingUpload`).
+The production can be activated again while its earlier files upload.
 
 ### Deleting a recording (#550)
 
@@ -219,11 +270,19 @@ sequenceDiagram
     Note over Strom,MinIO: recording runs for the live session
 
     Client->>OpenLive: POST /api/v1/productions/:id/deactivate
-    OpenLive->>Strom: recorder.splitNow + teardown flow
-    Strom->>MinIO: finalize + flush last segment
-    OpenLive->>MinIO: list objects under <productionId>/ prefix
-    OpenLive->>OpenLive: upsert RecordingDoc(s)
+    OpenLive->>Strom: (builtin.recorder: splitNow, ≤2 s) + stop flow
+    OpenLive->>Strom: list recordings/<id>/ (snapshot)
+    OpenLive->>OpenLive: persist recording-upload-job
+    OpenLive->>Strom: delete flow
+    OpenLive->>OpenLive: write production ended
     OpenLive-->>Client: 200 deactivated
+
+    Note over OpenLive,MinIO: background upload (OL-96)
+    OpenLive->>Strom: download each snapshot file
+    OpenLive->>MinIO: PutObject / multipart
+    OpenLive->>OpenLive: upsert RecordingDoc
+    OpenLive->>Strom: delete the file
+    OpenLive->>OpenLive: write lastRecordingUpload, delete job
 
     Client->>OpenLive: GET /api/v1/productions/:id/recordings
     OpenLive->>MinIO: presign GET (if private bucket)
@@ -251,8 +310,10 @@ idempotent registration as program. Their `RecordingDoc`s carry `kind: "input"`,
 `sourceId`, `sourceName`, `streamType` and, for WHIP inputs, `guests` / `guestLabel`.
 Deactivate sweeps every `<mixerInput>` directory first (leftovers of earlier activations too),
 then the program directory, so the program directory is empty when its sweep deletes it.
-Each recorded input adds roughly `RECORDING_INPUT_VIDEO_BITRATE_KBPS` + 128 kbit/s of AAC
-(about 1.9 GB/h at the default) to the Strom host's disk until its parts are uploaded.
+Each recorded input adds roughly the storage encode bitrate + 128 kbit/s of AAC to the Strom host's
+disk until its parts are uploaded. That bitrate is derived from the production's program picture
+(OL-93, [`iso-input-recording.md`](iso-input-recording.md) §10.1): about 1.9 GB/h at 720p30
+(4000 kbit/s), 3.7 GB/h at 1080p30 (8000), 6.0 GB/h at 1080p50 (13 300), 18 GB/h at 2160p60 (40 000).
 
 `GET /api/v1/recordings` and `GET /api/v1/productions/:id/recordings` take optional
 exact-match filters `productionId` (first route only), `activationId`, `kind`, `mixerInput`
@@ -263,7 +324,9 @@ and `sourceId`, and return the list sorted by `startedAt`, program before inputs
 
 Deactivate uploads every file under Strom's `recordings/<productionId>/` (and, since OL-32,
 under each `recordings/<productionId>/<mixerInput>/`), not only the
-segments the ending session wrote. Files earlier sessions left there (a failed upload, or a
+segments the ending session wrote — except files a still-running background upload of an
+earlier deactivate owns (OL-96). Only files named like recorder parts
+(`<stem>_<index>.<ext>`) are taken. Files earlier sessions left there (a failed upload, or a
 session recorded before object storage was configured) are uploaded by the next deactivate
 that has storage, then deleted from Strom like the rest. The first deactivate after storage is
 added therefore uploads the whole backlog at once.
@@ -292,7 +355,7 @@ Added to `src/config.ts` (same `process.env` + optional-fallback style used ther
 | `RECORDING_BLOCK` | no | `auto` | Which Strom block records program: `auto` = `builtin.liverecorder` (Live Recorder, fragmented MP4) when the Strom's block list has it, else `builtin.recorder`; `recorder` = always `builtin.recorder`. Any other value fails startup (OL-32a, [`iso-input-recording.md`](iso-input-recording.md) §4.1, ADR-011) |
 | `RECORDING_LOCAL_ONLY` | no | `false` | Accept a `recording` output with no storage target (no `connectionId` or `"default"`, and no `MINIO_*`). The recording stays on Strom's media path with no upload and no retention |
 | `RECORDING_MAX_INPUTS` | no | `8` | Most inputs one production may record to their own files (OL-32, [`iso-input-recording.md`](iso-input-recording.md) §10.1); integer 0-16; `0` turns input recording off (every enable returns 409 `record-cap-reached`). Provisional until the load measurement (OL-32c) |
-| `RECORDING_INPUT_VIDEO_BITRATE_KBPS` | no | `4000` | `bitrate` of each input recorder's H.264 encode (`builtin.videoenc`); integer 500-50000 |
+| `RECORDING_INPUT_VIDEO_BITRATE_KBPS` | no | _(unused)_ | **No longer read** (OL-93): each input recorder's H.264 encode runs at the storage encode bitrate derived from `pgm_resolution` and `pgm_framerate` ([`iso-input-recording.md`](iso-input-recording.md) §10.1). A set value logs a warning at startup |
 
 When the MinIO vars are unset and the output names no storage connection, creating a `recording`
 output is refused with `400` unless `RECORDING_LOCAL_ONLY=true` (default off). With the opt-in,

@@ -591,12 +591,20 @@ export interface ExportGstLaunchResponse {
 
 // --- Media ---
 
+/**
+ * One entry of a Strom media listing — Strom's `MediaFileEntry`
+ * (`types/src/api.rs`, v0.8.4): `is_directory`, with `size` (0 for
+ * directories) and `modified` (UNIX epoch seconds) as numbers.
+ */
 export interface MediaEntry {
   name: string
   path: string
-  is_dir: boolean
+  is_directory: boolean
+  /** Never sent by Strom; accepted only so older fixtures/forks still classify. */
+  is_dir?: boolean
   size?: number
-  modified?: string
+  modified?: number
+  mime_type?: string
 }
 
 export interface ListMediaResponse {
@@ -751,11 +759,18 @@ export interface WhepStreamsResponse {
 // --- WebSocket events ---
 
 export type FlowEvent =
-  | { type: 'flow_created'; flow: Flow }
-  | { type: 'flow_updated'; flow: Flow }
-  | { type: 'flow_deleted'; flow_id: string }
-  | { type: 'flow_started'; flow_id: string }
-  | { type: 'flow_stopped'; flow_id: string }
+  // Flow lifecycle events. Strom's `StromEvent` (`types/src/events.rs`) is
+  // `#[serde(tag = "type", content = "data")]`, so every frame is
+  // `{ "type": "<Variant>", "data": { ... } }` (issue #697). `FlowStopped` is
+  // sent by `stop_flow` (also when open-live itself stops the flow);
+  // `FlowStateChanged.state` is the `Debug` name of Strom's `PipelineState`:
+  // "Null" | "Ready" | "Paused" | "Playing" (`backend/src/gst/pipeline/bus.rs`).
+  | { type: 'FlowCreated'; data: { flow_id: string } }
+  | { type: 'FlowUpdated'; data: { flow_id: string } }
+  | { type: 'FlowDeleted'; data: { flow_id: string } }
+  | { type: 'FlowStarted'; data: { flow_id: string } }
+  | { type: 'FlowStopped'; data: { flow_id: string } }
+  | { type: 'FlowStateChanged'; data: { flow_id: string; state: string } }
   | { type: 'MeterData'; data: { flow_id: string; element_id: string; rms: number[]; peak: number[]; decay: number[] } }
   | { type: 'LoudnessData'; data: { flow_id: string; element_id: string; momentary: number; shortterm: number | null; integrated: number | null; loudness_range: number | null; true_peak: number[] } }
   // Strom's media_player block pushes player-state transitions and playhead
@@ -786,11 +801,27 @@ export type FlowEvent =
   // the failing element, qualified by its pad (e.g.
   // `b-clip-0-<suffix>:appsrc_video`), which the clip-relay matches back to a
   // clip player block id; `error` is the human-readable GStreamer message.
-  // `flow_id` is filtered when present but not required to route (the source id
-  // is already flow-unique). Shape per issue #360 — the Strom companion change
-  // that emits it is not yet merged, so field names follow the issue, not a
-  // verified `events.rs` variant.
-  | { type: 'PipelineError'; data: { flow_id?: string; source: string; error: string } }
+  // Shape verified against Strom `types/src/events.rs` (issue #697): `flow_id`
+  // is always sent, `source` is `Option<String>` (null when GStreamer named no
+  // element). The flow-health service (`services/flow-health.ts`) keeps the
+  // last one per production flow as the reason shown if the flow then stops.
+  | { type: 'PipelineError'; data: { flow_id: string; source?: string | null; error: string } }
+  // A GStreamer warning from the running pipeline. Same envelope. Shape verified
+  // against Strom `types/src/events.rs` on `main` @ e47e18de (Eyevinn/strom#1527,
+  // issue #704): `contained` (`ContainedFailure`) is present only when the
+  // warning reports a contained failure — a part of the flow failed, was cut off
+  // so the rest keeps running, and stays off until the flow restarts. Its
+  // `block_id` is the block instance id (`source` up to its first colon); `part`
+  // names the part inside that block (e.g. `multiviewer`, `input`) and is absent
+  // when the whole block is the part. Strom leaves `contained` out of an
+  // ordinary warning, and an older Strom never sends it. On a Strom with #1527,
+  // an error inside a contained branch arrives as this warning, not as a
+  // `PipelineError`. flow-health (`services/flow-health.ts`) marks the matching
+  // `outputErrors` entry `state: 'stopped'`; ordinary warnings are ignored.
+  | {
+      type: 'PipelineWarning'
+      data: { flow_id: string; warning: string; source?: string | null; contained?: { block_id: string; part?: string | null } | null }
+    }
   // Emitted by Strom's block health scan only when a block's status changes
   // (Eyevinn/strom#786). Same `{ type, data }` envelope.
   | { type: 'BlockHealthChanged'; data: BlockHealthReport & { flow_id: string } }
@@ -813,6 +844,18 @@ export type FlowEvent =
       data: { flow_id: string; block_id: string; tams_flow_id: string; object_id?: string; timerange: string }
     }
   | { type: 'TamsError'; data: { flow_id: string; block_id: string; error: string } }
+  // An MPEG-TS/SRT input with `map_audio_by_pid` assigned its audio outputs to
+  // the feed's audio streams (issue #591). Shape from Strom `types/src/events.rs`
+  // @ fac36ae6 (strom#1397): `outputs` has one entry per audio output, in output
+  // order, so `outputs[k]` is `audio_out_<k>`. `fallback: true` means the feed
+  // has no stream for that output and it carries the first stream instead;
+  // `pid` is null when the stream-id gave none. Sent again each time the
+  // demuxer finishes a stream list, so every caller reconnect sends a new one.
+  // Older Strom builds never send it.
+  | {
+      type: 'MpegTsSrtAudioMap'
+      data: { flow_id: string; block_id: string; outputs: Array<{ pid: number | null; fallback: boolean }> }
+    }
   | { type: 'ping' }
 
 // ---------------------------------------------------------------------------

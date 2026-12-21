@@ -376,12 +376,82 @@ components:
       type: string
       description: >-
         Derived output health (issue #255). `healthy` = the owning production is
-        active with a running flow; `down` = not running; `unknown` = health
-        could not be determined (or field absent, which is equivalent to
-        `unknown`). `degraded` is reserved in the enum for a future per-output
-        signal and is never emitted today. Clients must ignore unknown enum
-        values (forward-compat).
+        active with a running flow and the output has no `outputErrors` entry;
+        `degraded` (issue #701) = the same, but at least one `outputErrors`
+        entry exists for the output (its program feed or any input feed, e.g.
+        a `recording` output whose input recording errored). Not cleared when
+        the output recovers on its own, only by a stop or the next activation;
+        `down` = not running; `unknown` = health could not be determined (or
+        field absent, which is equivalent to `unknown`). Clients must ignore
+        unknown enum values (forward-compat).
       enum: [healthy, degraded, down, unknown]
+
+    OutputError:
+      type: object
+      description: >-
+        One output part (an output, the program recording, one input recording
+        of a `recording` output, or one TAMS flow of a `tams` output) that
+        reported a Strom pipeline error while the production runs (issue #701,
+        docs/specs/output-failure-reporting.md). At most one entry per
+        (`outputId`, `mixerInput`) per activation; a repeated error updates
+        `lastAt`, `count` and `error`. Ordered by `firstAt`, then `outputId`,
+        then `mixerInput`. A `TamsError` (upload failure) does not create an
+        entry: it is reported by `GET …/tams-status`.
+      required: [outputId, outputType, outputName, mixerInput, sourceId, sourceName, state, firstAt, lastAt, count, error]
+      properties:
+        outputId:
+          type: string
+          description: The output's id; `__whep__` for the virtual WHEP output.
+        outputType:
+          $ref: '#/components/schemas/OutputType'
+        outputName:
+          type: string
+          description: The output's name at activation ("WHEP Output" for `__whep__`).
+        mixerInput:
+          type: string
+          nullable: true
+          description: >-
+            `null` for the program feed; else the stored mixer input
+            (e.g. `video_in_3`) of the input recording or TAMS input flow.
+        sourceId:
+          type: string
+          nullable: true
+          description: The input's source; `null` for the program feed.
+        sourceName:
+          type: string
+          nullable: true
+          description: The input's multiview label at activation; `null` for the program feed.
+        state:
+          type: string
+          enum: [error, stopped]
+          description: >-
+            `error` = Strom reported a pipeline error from this part; it may
+            have recovered. `stopped` = Strom reported a contained failure of
+            this part (a `PipelineWarning` with `contained`, Eyevinn/strom#1527):
+            it was cut off and stays off until the production is restarted.
+            Once `stopped`, an entry stays `stopped` for the rest of the
+            activation. Clients treat an unknown value as `error`.
+        firstAt:
+          type: string
+          format: date-time
+          description: First error for this part in this activation. Stable; identifies the notice.
+        lastAt:
+          type: string
+          format: date-time
+          description: Newest error for this part.
+        count:
+          type: integer
+          minimum: 1
+          description: >-
+            Pipeline errors (and contained-failure warnings) attributed to
+            this part in this activation. May restart from the persisted value after an open-live restart.
+        error:
+          type: string
+          maxLength: 500
+          description: >-
+            Newest error text, with secrets removed (SRT passphrases, RTMP
+            stream keys and URL paths, URL userinfo, tokens) and cut to 500
+            characters.
 
     ProductionStatus:
       type: string
@@ -458,6 +528,35 @@ components:
             and `efp` sources (400 otherwise). Applied at the next activation; a
             value that cannot be applied is clamped to the first stream and
             reported as an `audio-stream-not-applied` activation warning (#516).
+        audioTracks:
+          type: array
+          minItems: 1
+          maxItems: 8
+          uniqueItems: true
+          items:
+            type: integer
+            minimum: 0
+          description: >-
+            Multi-track audio (issue #681): the 0-based audio elementary streams
+            this source brings into a production, in strip order, each on its
+            own audio mixer channel labelled `<source name> · <track label>`.
+            Absent means one track, `audioStreamIndex` (else 0), exactly as
+            before. Only valid for `srt` sources, and for `efp` with a single
+            entry (400 otherwise). Writing it also sets `audioStreamIndex` to its
+            first entry; sending it together with `audioStreamIndex` is a 400, as
+            is a repeated index. A track that cannot be applied is clamped to the
+            first stream and reported as its own `audio-stream-not-applied`
+            activation warning. Applied at the next activation.
+        audioTrackLabels:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            maxLength: 64
+          description: >-
+            Optional strip label per `audioTracks` entry, same length and order
+            (400 otherwise), e.g. `Commentary`, `English`. An empty label shows as
+            `A<index + 1>`. Requires `audioTracks` (stored or in the same request).
         liveIngest:
           type: object
           description: >-
@@ -515,6 +614,35 @@ components:
             and `efp` sources (400 otherwise). Applied at the next activation; a
             value that cannot be applied is clamped to the first stream and
             reported as an `audio-stream-not-applied` activation warning (#516).
+        audioTracks:
+          type: array
+          minItems: 1
+          maxItems: 8
+          uniqueItems: true
+          items:
+            type: integer
+            minimum: 0
+          description: >-
+            Multi-track audio (issue #681): the 0-based audio elementary streams
+            this source brings into a production, in strip order, each on its
+            own audio mixer channel labelled `<source name> · <track label>`.
+            Absent means one track, `audioStreamIndex` (else 0), exactly as
+            before. Only valid for `srt` sources, and for `efp` with a single
+            entry (400 otherwise). Writing it also sets `audioStreamIndex` to its
+            first entry; sending it together with `audioStreamIndex` is a 400, as
+            is a repeated index. A track that cannot be applied is clamped to the
+            first stream and reported as its own `audio-stream-not-applied`
+            activation warning. Applied at the next activation.
+        audioTrackLabels:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            maxLength: 64
+          description: >-
+            Optional strip label per `audioTracks` entry, same length and order
+            (400 otherwise), e.g. `Commentary`, `English`. An empty label shows as
+            `A<index + 1>`. Requires `audioTracks` (stored or in the same request).
 
     SourcePatch:
       type: object
@@ -543,6 +671,46 @@ components:
             and `efp` sources (400 otherwise). Applied at the next activation; a
             value that cannot be applied is clamped to the first stream and
             reported as an `audio-stream-not-applied` activation warning (#516).
+        audioTracks:
+          type: array
+          minItems: 1
+          maxItems: 8
+          uniqueItems: true
+          items:
+            type: integer
+            minimum: 0
+          description: >-
+            Multi-track audio (issue #681): the 0-based audio elementary streams
+            this source brings into a production, in strip order, each on its
+            own audio mixer channel labelled `<source name> · <track label>`.
+            Absent means one track, `audioStreamIndex` (else 0), exactly as
+            before. Only valid for `srt` sources, and for `efp` with a single
+            entry (400 otherwise). Writing it also sets `audioStreamIndex` to its
+            first entry; sending it together with `audioStreamIndex` is a 400, as
+            is a repeated index. A track that cannot be applied is clamped to the
+            first stream and reported as its own `audio-stream-not-applied`
+            activation warning. Applied at the next activation. On PATCH,
+            sending `audioStreamIndex` alone clears `audioTracks` and
+            `audioTrackLabels`, sending `audioTracks` without
+            `audioTrackLabels` clears the labels, and a `streamType` change to
+            anything but `srt`/`efp` clears both. A PATCH that changes the
+            source's effective track list (`audioTracks`, an `audioStreamIndex`
+            that clears a stored `audioTracks`, or a `streamType` change that
+            drops one) is a 409 while the source is assigned to an activating or
+            active production, because the running flow keeps its channel
+            numbering. Labels-only changes, resending the same list, and an
+            `audioStreamIndex` change on a source without `audioTracks` are
+            allowed while live.
+        audioTrackLabels:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            maxLength: 64
+          description: >-
+            Optional strip label per `audioTracks` entry, same length and order
+            (400 otherwise), e.g. `Commentary`, `English`. An empty label shows as
+            `A<index + 1>`. Requires `audioTracks` (stored or in the same request).
 
     # ── Graphic ─────────────────────────────────────────────────────────────────
 
@@ -613,9 +781,11 @@ components:
             - $ref: '#/components/schemas/OutputStatus'
           description: >-
             Derived output health (issue #255). Read-only; computed on read from
-            the owning production's live flow state, not persisted. Optional —
-            an absent value is equivalent to `unknown`. Never present on a
-            `tams` output.
+            the owning production's live flow state, not persisted. `degraded`
+            when the running production has an `outputErrors` entry for this
+            output (issue #701). Optional — an absent value is equivalent to
+            `unknown`. Never present on a `tams` output (its errors are in the
+            production's `outputErrors`).
         connectionId:
           type: string
           description: >-
@@ -664,7 +834,10 @@ components:
       description: >-
         Writing settings of a `tams` output (OL-82). Every field is optional;
         absent = the instance default (`GET /api/v1/outputs/tams-defaults`).
-        An unknown field is a 400.
+        An unknown field is a 400. That includes the former settings
+        `container` and `videoBitrateKbps` (removed in OL-93: capture always
+        writes MPEG-TS at the storage encode rule's bitrate), with any value,
+        `null` included.
       properties:
         segmentMs:
           type: integer
@@ -674,22 +847,14 @@ components:
         retentionS:
           type: integer
           description: 0 (keep everything) or 30 to 2 592 000 s (default `TAMS_RETENTION_S`).
-        container:
-          type: string
-          enum: [mpegts, mp4]
-          description: Default `mpegts`.
-        videoBitrateKbps:
-          type: integer
-          minimum: 500
-          maximum: 50000
-          description: Default `TAMS_VIDEO_BITRATE_KBPS`.
 
     TamsOutputSettingsPatch:
       type: object
       additionalProperties: false
       description: >-
         As `TamsOutputSettings`; an omitted field keeps the stored value and
-        `null` goes back to the instance default.
+        `null` goes back to the instance default. An unknown field, including
+        `container` or `videoBitrateKbps` (any value, `null` included), is a 400.
       properties:
         segmentMs:
           type: integer
@@ -699,28 +864,14 @@ components:
         retentionS:
           type: integer
           nullable: true
-        container:
-          type: string
-          nullable: true
-          enum: [mpegts, mp4]
-        videoBitrateKbps:
-          type: integer
-          nullable: true
-          minimum: 500
-          maximum: 50000
 
     TamsOutputEffectiveSettings:
       type: object
-      required: [segmentMs, retentionS, container, videoBitrateKbps]
+      required: [segmentMs, retentionS]
       properties:
         segmentMs:
           type: integer
         retentionS:
-          type: integer
-        container:
-          type: string
-          enum: [mpegts, mp4]
-        videoBitrateKbps:
           type: integer
 
     TamsOutputDefaults:
@@ -729,16 +880,11 @@ components:
       properties:
         defaults:
           type: object
-          required: [segmentMs, retentionS, container, videoBitrateKbps, maxInputs]
+          required: [segmentMs, retentionS, maxInputs]
           properties:
             segmentMs:
               type: integer
             retentionS:
-              type: integer
-            container:
-              type: string
-              enum: [mpegts, mp4]
-            videoBitrateKbps:
               type: integer
             maxInputs:
               type: integer
@@ -750,7 +896,7 @@ components:
           type: object
           description: >-
             Inclusive `[min, max]`. `retentionS` also accepts 0 (keep everything).
-          required: [segmentMs, retentionS, videoBitrateKbps]
+          required: [segmentMs, retentionS]
           properties:
             segmentMs:
               type: array
@@ -759,12 +905,6 @@ components:
               minItems: 2
               maxItems: 2
             retentionS:
-              type: array
-              items:
-                type: integer
-              minItems: 2
-              maxItems: 2
-            videoBitrateKbps:
               type: array
               items:
                 type: integer
@@ -852,6 +992,15 @@ components:
           type: string
           enum: [whip, srt, efp]
           description: "Input recordings only: the source's type at activation."
+        audioTracks:
+          type: array
+          description: >-
+            Input recordings of a multi-track input only (OL-92): the file's
+            audio tracks in file order, with the track labels taken at
+            activation. Absent for an input with one audio track and on a
+            leftover file of an earlier activation.
+          items:
+            $ref: '#/components/schemas/RecordingAudioTrack'
         guests:
           type: array
           description: >-
@@ -1164,6 +1313,17 @@ components:
         audioStreamIndex:
           type: integer
           minimum: 0
+        audioTracks:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+          description: SRT/EFP only. The source's selected audio tracks (issue #681); same rules as on `Source`.
+        audioTrackLabels:
+          type: array
+          items:
+            type: string
+          description: Per-track labels, one per `audioTracks` entry.
         auth:
           type: object
           description: HTML sources only. The header value is never written (see `secretSet`); a profile's id and status are not written.
@@ -1346,7 +1506,11 @@ components:
             plans as `invalid`.
         tams:
           type: object
-          description: '`tams` outputs only (always written): the writing settings; an absent field is the instance default.'
+          description: >-
+            `tams` outputs only (always written): the writing settings; an absent
+            field is the instance default. `container` and `videoBitrateKbps` are
+            no longer settings (OL-93): a file exported before that may still
+            carry them, and import drops them without error.
           properties:
             segmentMs:
               type: integer
@@ -1355,13 +1519,6 @@ components:
             retentionS:
               type: integer
               description: 0 (keep everything) or 30 to 2592000.
-            container:
-              type: string
-              enum: [mpegts, mp4]
-            videoBitrateKbps:
-              type: integer
-              minimum: 500
-              maximum: 50000
 
     ConfigSourceTarget:
       type: object
@@ -1959,6 +2116,29 @@ components:
         streamType:
           type: string
           enum: [whip, srt, efp]
+        audioTracks:
+          type: array
+          description: >-
+            Multi-track inputs only (OL-92): the audio tracks the input's file
+            holds, in file order, with their labels at activation. Absent for
+            an input with one audio track.
+          items:
+            $ref: '#/components/schemas/RecordingAudioTrack'
+
+    RecordingAudioTrack:
+      type: object
+      description: One audio track of a multi-track input recording (OL-92).
+      required: [index, label]
+      properties:
+        index:
+          type: integer
+          minimum: 0
+          description: 0-based audio track in the file.
+        label:
+          type: string
+          description: >-
+            The track's label at activation: its `audioTrackLabels` entry, else
+            `A<stream + 1>`.
 
     SourceRecordInput:
       type: object
@@ -2344,9 +2524,11 @@ components:
     AudioStreamNotAppliedWarning:
       type: object
       description: >-
-        A source's `audioStreamIndex` was not applied on one input; the input
-        was built on the first audio stream instead (issue #516). One warning
-        per affected `mixerInput`.
+        A source's selected audio stream was not applied on one input; that
+        channel was built on the first audio stream instead (issue #516). One
+        warning per affected `mixerInput`, and for a source with `audioTracks`
+        one per track that cannot be applied (issue #681); the other tracks
+        still play.
       required: [type, sourceId, mixerInput, requestedIndex, appliedIndex, reason, message]
       properties:
         type:
@@ -2360,7 +2542,9 @@ components:
         requestedIndex:
           type: integer
           minimum: 1
-          description: The source's effective `audioStreamIndex` (0-based).
+          description: >-
+            The stream that was not applied (0-based): the source's effective
+            `audioStreamIndex`, or the `audioTracks` entry this warning is about.
         appliedIndex:
           type: integer
           enum: [0]
@@ -2450,6 +2634,24 @@ components:
             $ref: '#/components/schemas/ProductionGraphicAssignment'
         stromFlowId:
           type: string
+        endedReason:
+          type: string
+          enum: [deactivated, idle, flow-lost, flow-error]
+          description: >-
+            Why the production reached `ended` (issue #255): an explicit
+            deactivate, the idle watchdog, the startup reconcile finding its
+            Strom flow gone, or its Strom flow stopping on its own while it was
+            `active` (`flow-error`, issue #697). Absent otherwise; cleared on
+            the next activation. Clients must ignore unknown values.
+        endedError:
+          type: string
+          maxLength: 500
+          description: >-
+            Set with `endedReason: flow-error` (issue #697): the last Strom
+            pipeline error for the flow (secrets scrubbed: the production's SRT
+            passphrases, RTMP stream keys and URL paths, URL userinfo and
+            tokens, issue #701), or "Media pipeline stopped unexpectedly".
+            Cleared on the next activation.
         whepEndpoint:
           type: string
           description: Multiview WHEP endpoint URL
@@ -2506,6 +2708,18 @@ components:
             $ref: '#/components/schemas/ActivationWarning'
         tamsCaptureState:
           $ref: '#/components/schemas/TamsCaptureState'
+        outputErrors:
+          type: array
+          readOnly: true
+          description: >-
+            Output parts of the running activation that reported a Strom
+            pipeline error (issue #701). Present only while the production is
+            `active` and at least one part errored; cleared by every stop path
+            and by the next activation. Read-only, derived (in-memory state of
+            the flow-health service, seeded from the doc after an open-live
+            restart). The production keeps running.
+          items:
+            $ref: '#/components/schemas/OutputError'
         tamsCaptureRun:
           type: object
           description: >-
@@ -2543,12 +2757,88 @@ components:
                     type: string
                   label:
                     type: string
+        recordingUpload:
+          $ref: '#/components/schemas/RecordingUploadProgress'
+        lastRecordingUpload:
+          $ref: '#/components/schemas/RecordingUploadSummary'
         createdAt:
           type: string
           format: date-time
         updatedAt:
           type: string
           format: date-time
+
+    RecordingUploadProgress:
+      type: object
+      readOnly: true
+      required: [state, activationId, startedAt, total, uploaded, failed]
+      description: >-
+        Present while recordings of an ended activation are still being
+        uploaded in the background (OL-96, issue #690); absent otherwise.
+        Read-only and derived, never stored. When more than one ended
+        activation is still uploading, the oldest one is shown. The production
+        can be activated again while this is present. The outcome lands in
+        `lastRecordingUpload` when the upload ends.
+      properties:
+        state:
+          type: string
+          enum: [uploading]
+        activationId:
+          type: string
+          description: The Strom flow id of the activation whose files are uploading (`Recording.activationId`).
+        startedAt:
+          type: string
+          format: date-time
+          description: When the deactivate queued the upload.
+        total:
+          type: integer
+          description: Files in the upload.
+        uploaded:
+          type: integer
+          description: Files uploaded and listed as recordings so far.
+        failed:
+          type: integer
+          description: Files that failed so far; they stay on Strom.
+
+    RecordingUploadSummary:
+      type: object
+      readOnly: true
+      required: [finishedAt, uploaded, failed]
+      description: >-
+        Outcome of the last deactivate's recording upload (issue #534). Since
+        OL-96 (#690) the upload runs after the production has ended, so this is
+        set when the background upload finishes, not by the deactivate itself
+        (except when there is no storage target: then it is set at once).
+      properties:
+        finishedAt:
+          type: string
+          format: date-time
+        outputId:
+          type: string
+        connectionId:
+          type: string
+          description: Storage connection used; absent = the default (env) connection.
+        bucket:
+          type: string
+        uploaded:
+          type: integer
+          description: Files uploaded and listed as recordings.
+        failed:
+          type: array
+          description: Files that failed to upload or register; they stay on Strom for the next deactivate.
+          items:
+            type: object
+            required: [file, error]
+            properties:
+              file:
+                type: string
+              error:
+                type: string
+        reason:
+          type: string
+          enum: [no-storage-target, connection-not-found, connection-no-bucket, auth-error, upload-error]
+        message:
+          type: string
 
     TamsCaptureState:
       type: string
@@ -3398,7 +3688,9 @@ paths:
         '409':
           description: >-
             Hostless SRT listener port is already held by another source or output, or no
-            port is free in the range for a port-0 assignment request
+            port is free in the range for a port-0 assignment request; or the patch changes
+            the source's audio track list (see `SourcePatch.audioTracks`) while the source
+            is assigned to an activating or active production (issue #681)
           content:
             application/json:
               schema:
@@ -3570,7 +3862,9 @@ paths:
             Validation error. On a `tams` output also: `connectionId is required on
             a tams output`, `Storage connection not found`, `A tams output needs a
             tams storage connection`, `tams is only valid on a tams output`,
-            `url is not valid on a tams output`, and out-of-range settings.
+            `url is not valid on a tams output`, out-of-range settings, and an
+            unknown `tams` field, including the removed `container` and
+            `videoBitrateKbps` (OL-93; any value, `null` included). Nothing is stored.
         '422':
           description: >-
             Hostless SRT listener port is outside this instance's leased range (see
@@ -3663,7 +3957,9 @@ paths:
           description: >-
             Validation error, or a field that does not apply to the output's type
             (`tams`, `rtmp`, `url`, `connectionId`), or a `connectionId` of the wrong
-            storage kind or not found.
+            storage kind or not found. On a `tams` output also an unknown `tams`
+            field, including the removed `container` and `videoBitrateKbps`
+            (OL-93; any value, `null` included); the stored output is unchanged.
           content:
             application/json:
               schema:
@@ -4321,7 +4617,12 @@ paths:
           type: string
     post:
       summary: Deactivate production
-      description: Stops the Strom flow and tears down the pipeline.
+      description: >-
+        Stops the Strom flow and tears down the pipeline. Strom is stopped
+        first, and the call returns once the flow, talkback and guest sessions
+        are torn down: recordings are uploaded in the background afterwards
+        (OL-96, issue #690). While they upload, the production carries
+        `recordingUpload`; the outcome is stored as `lastRecordingUpload`.
       operationId: deactivateProduction
       tags: [Productions]
       responses:
@@ -4586,16 +4887,11 @@ paths:
                     type: object
                     nullable: true
                     description: The output's settings with every absent field filled from the instance defaults.
-                    required: [segmentMs, retentionS, container, videoBitrateKbps, connectionId]
+                    required: [segmentMs, retentionS, connectionId]
                     properties:
                       segmentMs:
                         type: integer
                       retentionS:
-                        type: integer
-                      container:
-                        type: string
-                        enum: [mpegts, mp4]
-                      videoBitrateKbps:
                         type: integer
                       connectionId:
                         type: string
@@ -4607,8 +4903,6 @@ paths:
                       segmentMs:
                         type: integer
                       retentionS:
-                        type: integer
-                      videoBitrateKbps:
                         type: integer
                       maxInputs:
                         type: integer
@@ -5258,9 +5552,31 @@ paths:
                       type: string
                     label:
                       type: string
+                      description: >-
+                        Strip label. For a source with `audioTracks` (issue #681)
+                        `<source name> · <track label>`, the track label being the
+                        `audioTrackLabels` entry or `A<index + 1>`; otherwise the
+                        source name (or `Guest N` / the joined guest's name).
                     mixerInput:
                       type: string
                       nullable: true
+                    track:
+                      type: integer
+                      minimum: 0
+                      nullable: true
+                      description: >-
+                        0-based audio stream index this channel carries (issue
+                        #681): an `audioTracks` entry, else the source's
+                        `audioStreamIndex` (or 0). `null` for `main` and for a
+                        channel no source resolves to. All channels of one
+                        `mixerInput` follow its cut together under `AFV_SET`.
+                    trackLabel:
+                      type: string
+                      nullable: true
+                      description: >-
+                        Track part of the label (`audioTrackLabels` entry or
+                        `A<index + 1>`) for a source with `audioTracks`; `null`
+                        otherwise.
 
   /api/v1/productions/{id}/audio/{elementId}:
     parameters:
@@ -6354,6 +6670,84 @@ paths:
         '204':
           description: Session torn down (idempotent)
 
+  /api/v1/productions/{id}/returns/{mixerInput}/fast/whep:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: mixerInput
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      summary: Establish the fast (low-latency, audio-only) return WHEP session
+      description: >-
+        Same as the picture feed route, for the fast feed: proxies a WHEP offer to
+        the Strom endpoint derived SERVER-SIDE from the production's persisted
+        `fastWhepUrls`. Guest tokens are scoped the same way, with the session bound
+        separately from the picture feed's.
+      operationId: startReturnFastWhep
+      tags: [Returns]
+      requestBody:
+        required: true
+        content:
+          application/sdp:
+            schema:
+              type: string
+      responses:
+        '201':
+          description: WHEP answer SDP
+          content:
+            application/sdp:
+              schema:
+                type: string
+        '404':
+          description: Production not found, or no fast feed on this input
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Production inactive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Upstream Strom unreachable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/v1/productions/{id}/returns/{mixerInput}/fast/whep/{sessionId}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: mixerInput
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: sessionId
+        in: path
+        required: true
+        schema:
+          type: string
+    delete:
+      summary: Tear down the fast return WHEP session
+      operationId: stopReturnFastWhep
+      tags: [Returns]
+      responses:
+        '204':
+          description: Session torn down (idempotent)
+
   /api/v1/productions/{id}/previews/{mixerInput}/whep:
     parameters:
       - name: id
@@ -6534,84 +6928,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-
-  /api/v1/productions/{id}/returns/{mixerInput}/fast/whep:
-    parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: mixerInput
-        in: path
-        required: true
-        schema:
-          type: string
-    post:
-      summary: Establish the fast (low-latency, audio-only) return WHEP session
-      description: >-
-        Same as the picture feed route, for the fast feed: proxies a WHEP offer to
-        the Strom endpoint derived SERVER-SIDE from the production's persisted
-        `fastWhepUrls`. Guest tokens are scoped the same way, with the session bound
-        separately from the picture feed's.
-      operationId: startReturnFastWhep
-      tags: [Returns]
-      requestBody:
-        required: true
-        content:
-          application/sdp:
-            schema:
-              type: string
-      responses:
-        '201':
-          description: WHEP answer SDP
-          content:
-            application/sdp:
-              schema:
-                type: string
-        '404':
-          description: Production not found, or no fast feed on this input
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '409':
-          description: Production inactive
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-        '503':
-          description: Upstream Strom unreachable
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
-
-  /api/v1/productions/{id}/returns/{mixerInput}/fast/whep/{sessionId}:
-    parameters:
-      - name: id
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: mixerInput
-        in: path
-        required: true
-        schema:
-          type: string
-      - name: sessionId
-        in: path
-        required: true
-        schema:
-          type: string
-    delete:
-      summary: Tear down the fast return WHEP session
-      operationId: stopReturnFastWhep
-      tags: [Returns]
-      responses:
-        '204':
-          description: Session torn down (idempotent)
 
   /api/v1/productions/{id}/guests:
     parameters:

@@ -57,7 +57,7 @@ describe('strom-recorder-events', () => {
 
     sockets[0]!.handlers.onOpen();
     sockets[0]!.handlers.onEvent(fileEvent('recordings/p/p_20261022_080000_00001.mp4'));
-    sockets[0]!.handlers.onEvent({ type: 'flow_started', flow_id: 'flow-1' });
+    sockets[0]!.handlers.onEvent({ type: 'FlowStarted', data: { flow_id: 'flow-1' } });
 
     const expected = {
       flowId: 'flow-1',
@@ -244,5 +244,30 @@ describe('strom-recorder-events', () => {
     expect(reconnectDelayMs(0)).toBe(1000);
     expect(reconnectDelayMs(3)).toBe(8000);
     expect(reconnectDelayMs(10)).toBe(30_000);
+  });
+});
+
+describe('PipelineWarning dispatch (issue #704)', () => {
+  it('passes on only a warning with Strom\'s contained marker, as kind "contained"', async () => {
+    const onFlowEvent = vi.fn();
+    subscribeRecorderEvents({ onFlowEvent });
+    await vi.advanceTimersByTimeAsync(0);
+    const h = sockets[0]!.handlers;
+    h.onOpen();
+
+    // Ordinary warnings: no `contained` key (older Strom), null, or malformed.
+    h.onEvent({ type: 'PipelineWarning', data: { flow_id: 'flow-1', warning: 'late buffer', source: 'b-out-x:queue' } });
+    h.onEvent({ type: 'PipelineWarning', data: { flow_id: 'flow-1', warning: 'late buffer', source: null, contained: null } });
+    h.onEvent({ type: 'PipelineWarning', data: { flow_id: 'flow-1', warning: 'w', contained: {} } } as never);
+    h.onEvent({ type: 'PipelineWarning', data: { flow_id: 'flow-1', warning: 'w', contained: { block_id: '' } } });
+    h.onEvent({ type: 'PipelineWarning', data: { flow_id: 'flow-1', contained: { block_id: 'b' } } } as never);
+    expect(onFlowEvent).not.toHaveBeenCalled();
+
+    h.onEvent({ type: 'PipelineWarning', data: { flow_id: 'flow-1', warning: 'gone', source: 'b-out-x:guard', contained: { block_id: 'b-out-x' } } });
+    h.onEvent({ type: 'PipelineWarning', data: { flow_id: 'flow-1', warning: 'in', source: null, contained: { block_id: 'mixer', part: 'input' } } });
+    expect(onFlowEvent.mock.calls.map((c) => c[0])).toEqual([
+      { kind: 'contained', flowId: 'flow-1', warning: 'gone', blockId: 'b-out-x', source: 'b-out-x:guard' },
+      { kind: 'contained', flowId: 'flow-1', warning: 'in', blockId: 'mixer', part: 'input' },
+    ]);
   });
 });

@@ -7,13 +7,19 @@ import { sweepGuestsOnProductionEnd } from './guest-sweep.js';
 import { stoppedStatus } from '../lib/production-health.js';
 import { retireActiveTamsKeys } from '../lib/tams-credentials.js';
 import type { ProductionDoc } from '../db/types.js';
+import { trackProductionFlow } from './flow-health.js';
+import { runDeactivation } from '../routes/productions.js';
 import { removeOrphanConversationFlows } from '../lib/fast-returns.js';
 
 /**
  * Startup reconciliation: cross-reference each production's stored stromFlowId
  * against the live Strom flow list so the DB reflects reality after a restart.
  *
- * - Productions with a stromFlowId still present in Strom → mark active
+ * - Productions with a stromFlowId still present AND running in Strom → mark active
+ * - Productions that were 'active' whose flow is still listed but not running
+ *   (it stopped on a pipeline error) → ended with 'flow-error' through the
+ *   regular deactivate path, which tears down the dead flow (#697). Never
+ *   restored to active.
  * - Productions that were 'active' whose flow is gone → mark 'ended' (#255)
  * - Productions stuck in 'activating' (no live flow) → mark inactive
  *
@@ -33,12 +39,14 @@ export async function reconcileProductionStatuses(
 
   let liveFlows: import('../lib/strom.js').Flow[];
   let liveFlowIds: Set<string>;
+  let runningFlowIds: Set<string>;
   let strom: StromClient;
   try {
     const stromToken = await getStromToken(config.stromToken);
     strom = new StromClient({ baseUrl: config.stromUrl, token: stromToken });
     ({ flows: liveFlows } = await strom.flows.list());
     liveFlowIds = new Set(liveFlows.map((f) => f.id));
+    runningFlowIds = new Set(liveFlows.filter((f) => f.running === true).map((f) => f.id));
     log.debug({ count: liveFlowIds.size }, '[reconcile] Fetched Strom flows');
   } catch (err) {
     log.warn({ err }, '[reconcile] Could not reach Strom — skipping');
@@ -76,7 +84,16 @@ export async function reconcileProductionStatuses(
       ? doc.stromFlowId
       : (flowByProdId.get(doc._id) ?? null);
 
-    if (liveFlowId && (doc.status !== 'active' || doc.stromFlowId !== liveFlowId)) {
+    if (liveFlowId && !runningFlowIds.has(liveFlowId)) {
+      // The flow is still listed but stopped (#697): never revive the
+      // production. One that was on air ends with 'flow-error' through the
+      // regular deactivate path (flow, recording and TAMS teardown); one that
+      // never got there resets to inactive the same way. Anything else is left
+      // alone.
+      if (doc.status === 'active' || doc.status === 'activating') {
+        await endStoppedFlowProduction(doc, liveFlowId, log);
+      }
+    } else if (liveFlowId && (doc.status !== 'active' || doc.stromFlowId !== liveFlowId)) {
       try {
         // Shared-GPU accrual (issue #500): the flow is still live after a restart,
         // so PRESERVE the recorded start — the settle sweep then accrues the hours
@@ -93,9 +110,13 @@ export async function reconcileProductionStatuses(
           updatedAt: new Date().toISOString(),
         } as ProductionDoc);
         log.info({ productionId: doc._id, stromFlowId: liveFlowId }, '[reconcile] Restored production to active');
+        trackProductionFlow(doc._id, liveFlowId);
       } catch (err) {
         log.error({ err, productionId: doc._id }, '[reconcile] Failed to restore production to active');
       }
+    } else if (liveFlowId && doc.status === 'active') {
+      // Already active on its running flow: watch it for a stop on error (#697).
+      trackProductionFlow(doc._id, liveFlowId);
     } else if (!liveFlowId && (doc.status === 'active' || doc.status === 'activating')) {
       // Transition rule (spec §1): a doc that was `active` whose Strom flow has
       // disappeared broadcast and then stopped abnormally — it becomes `ended`
@@ -124,6 +145,9 @@ export async function reconcileProductionStatuses(
           // retired, as on deactivate (OL-81 #648, spec tams-capture.md §4.6).
           tamsCaptureRun: undefined,
           tamsCredentialKeys: retireActiveTamsKeys(doc.tamsCredentialKeys),
+          // Output error attribution (issue #701, spec output-failure-reporting.md §4): over with the flow.
+          outputBlocks: undefined,
+          outputErrors: undefined,
           updatedAt: new Date().toISOString(),
         } as ProductionDoc);
         log.info({ productionId: doc._id, status: nextStatus }, '[reconcile] Reset stale production');
@@ -131,5 +155,23 @@ export async function reconcileProductionStatuses(
         log.error({ err, productionId: doc._id }, '[reconcile] Failed to reset stale production');
       }
     }
+  }
+}
+
+/**
+ * A production whose flow Strom still lists but no longer runs (#697): end it
+ * through the regular deactivate path with `flow-error`. The doc first names
+ * the listed flow when it lost the id (flow found by its description tag), so
+ * the teardown deletes it. Never throws.
+ */
+async function endStoppedFlowProduction(doc: ProductionDoc, flowId: string, log: FastifyBaseLogger): Promise<void> {
+  try {
+    if (doc.stromFlowId !== flowId) {
+      await getDb().insert({ ...doc, stromFlowId: flowId, updatedAt: new Date().toISOString() } as ProductionDoc);
+    }
+    const result = await runDeactivation(doc._id, log, { trigger: 'flow-error' });
+    log.info({ productionId: doc._id, stromFlowId: flowId, status: result.status }, '[reconcile] Flow stopped on error — production ended');
+  } catch (err) {
+    log.error({ err, productionId: doc._id }, '[reconcile] Failed to end production whose flow stopped');
   }
 }

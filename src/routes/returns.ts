@@ -79,7 +79,7 @@ function returnView(doc: ProductionDoc, mixerInput: string) {
  * Proxies a WHEP offer to a server-scoped Strom target (`target`, derived from
  * the production doc by the caller — never a client-supplied URL) and scopes
  * teardown back through THIS app (never a raw target param). Shared by the
- * return picture and fast routes — crew (`/api/v1/productions/...`) and guest alias
+ * return routes (picture and fast feed) — crew (`/api/v1/productions/...`) and guest alias
  * (`/api/v1/guests/:inviteId/...`, issue #423) — and the commentator preview
  * routes; `buildLocation` maps the Strom session id to the caller-appropriate
  * teardown path.
@@ -205,9 +205,10 @@ async function bindWhepSession(
 }
 
 /**
- * Proxies a return WHEP offer, picture or fast feed (crew route and guest
- * alias). When `guestSession` is set the minted session id is bound to it in
- * that feed's own field (issue #380).
+ * Proxies a return WHEP offer for the picture or fast feed (crew route and
+ * guest alias). When `guestSession` is set the minted session id is bound to it
+ * under the feed's own field (`returnWhepSessionId` / `fastWhepSessionId`,
+ * issue #380), so neither feed's id tears down the other.
  */
 function proxyReturnWhep(args: {
   reply: FastifyReply;
@@ -218,12 +219,12 @@ function proxyReturnWhep(args: {
   buildLocation: (sessionId: string) => string;
   guestSession?: GuestSessionDoc;
 }): Promise<FastifyReply> {
-  const { mixerInput, feed, guestSession, ...rest } = args;
+  const { mixerInput, guestSession, feed, ...rest } = args;
   return proxyScopedWhep({
     ...rest,
     target: returnStromUrl(args.doc, mixerInput, feed),
     feed: 'Return',
-    logName: `return ${feed} WHEP`,
+    logName: feed === 'fast' ? 'return fast WHEP' : 'return picture WHEP',
     bindGuestSession: guestSession
       ? {
           session: guestSession,
@@ -237,7 +238,7 @@ function proxyReturnWhep(args: {
  * Tears down a server-scoped WHEP session on Strom, rebuilding the Strom
  * resource URL from the endpoint origin + session id (the session is tied to
  * THIS feed's endpoint `base` URL, not an arbitrary target). Shared by the
- * crew and guest DELETE routes of the return feeds and the commentator
+ * crew and guest DELETE routes of the return picture and the commentator
  * preview; the caller is responsible for the ownership check first.
  */
 async function teardownScopedWhep(

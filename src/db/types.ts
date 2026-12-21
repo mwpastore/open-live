@@ -184,6 +184,22 @@ export interface SourceDoc {
    */
   audioStreamIndex?: number;
   /**
+   * Multi-track audio (issue #681, OL-91): 0-based audio elementary-stream
+   * indexes this SRT source brings into the production, in strip order, each on
+   * its own audio mixer channel. At most 8 distinct
+   * entries. Absent => one track, `audioStreamIndex ?? 0`, exactly as before
+   * (no migration). Writing it also sets `audioStreamIndex = audioTracks[0]`;
+   * writing `audioStreamIndex` alone clears it. Only valid for srt (and, with a
+   * single entry, efp) sources.
+   */
+  audioTracks?: number[];
+  /**
+   * Optional per-track strip labels, same length and order as `audioTracks`
+   * (e.g. "Commentary", "English"). A track without a label is shown as
+   * `A<index + 1>`.
+   */
+  audioTrackLabels?: string[];
+  /**
    * Authenticated-HTML-source auth material (issue #314). Present only for
    * `streamType: 'html'`. Additive and defaulted-absent — every existing source
    * stays valid unchanged. See {@link HtmlSourceAuth}.
@@ -269,20 +285,29 @@ export interface GraphicDoc {
 
 export type OutputType = 'mpegtssrt' | 'efpsrt' | 'whep' | 'recording' | 'rtmp' | 'tams';
 
+// Record keyed by the union, so adding an OutputType without listing it here fails to compile.
+const OUTPUT_TYPE_KEYS: Record<OutputType, true> = { mpegtssrt: true, efpsrt: true, whep: true, recording: true, rtmp: true, tams: true };
+
+/** Whether `value` is a known {@link OutputType} (for data read back from the DB). */
+export function isOutputType(value: unknown): value is OutputType {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(OUTPUT_TYPE_KEYS, value);
+}
+
 /**
  * `OutputDoc.tams` — the stored writing settings of a `tams` output (OL-82,
  * `docs/specs/tams-storage-output.md` §3.2, §4.1). An absent field means the
- * instance default (`TAMS_SEGMENT_MS`, `TAMS_RETENTION_S`,
- * `TAMS_VIDEO_BITRATE_KBPS`; `container` `mpegts`). Holds no secret.
+ * instance default (`TAMS_SEGMENT_MS`, `TAMS_RETENTION_S`). Holds no secret.
+ *
+ * `container` and `videoBitrateKbps` are no longer settings (OL-93, issue
+ * #683): capture always writes MPEG-TS at the storage encode rule's bitrate.
+ * A document stored before that may still carry them; they are ignored on read
+ * and dropped on the next save.
  */
 export interface TamsOutputSettings {
   /** 200 to 10 000. */
   segmentMs?: number;
   /** 0 (keep all) or 30 to 2 592 000. */
   retentionS?: number;
-  container?: TamsContainer;
-  /** 500 to 50 000. */
-  videoBitrateKbps?: number;
 }
 
 /**
@@ -322,13 +347,62 @@ export interface RtmpDestination {
 /**
  * Output health surfaced to single-source downstream consumers (issue #255).
  *
- * The enum shape is future-proofed to include `degraded`, but only
- * `healthy | down | unknown` are ever derived/emitted today — Strom exposes no
- * per-output liveness signal to populate `degraded` truthfully (spec §2 / OQ-2).
- * `unknown` is also the absent-value semantics: an omitted `status` is
- * equivalent to `unknown`.
+ * `degraded` (issue #701, spec output-failure-reporting.md §3.2): the output is
+ * assigned to an `active` production with a running flow, and at least one
+ * {@link OutputError} exists for it (program feed or any input feed). It
+ * resolves `production-lifecycle-health.md` OQ-2. `unknown` is also the
+ * absent-value semantics: an omitted `status` is equivalent to `unknown`.
  */
 export type OutputStatus = 'healthy' | 'degraded' | 'down' | 'unknown';
+
+/**
+ * One output part (an output, the program recording, one input recording, one
+ * TAMS flow) that reported a Strom PipelineError while the production runs
+ * (issue #701, spec output-failure-reporting.md §3.1). One entry per
+ * `(outputId, mixerInput)` per activation. Returned as `outputErrors`.
+ */
+export interface OutputError {
+  /** OutputDoc._id; '__whep__' for the virtual WHEP output. */
+  outputId: string;
+  outputType: OutputType;
+  /** OutputDoc.name at activation. */
+  outputName: string;
+  /** null = the program feed; else the STORED mixer input (e.g. 'video_in_3'), never the compacted Strom pad. */
+  mixerInput: string | null;
+  /** The input's source; null for the program feed. */
+  sourceId: string | null;
+  /** Multiview label at activation; null for program. */
+  sourceName: string | null;
+  /**
+   * 'error' — Strom reported a PipelineError from this part; it may have
+   * recovered. 'stopped' — Strom reported a contained failure of this part (a
+   * `PipelineWarning` with `contained`, Eyevinn/strom#1527, issue #704): it was
+   * cut off and stays off until the production is restarted. Once 'stopped',
+   * an entry stays 'stopped' for the rest of the activation.
+   */
+  state: 'error' | 'stopped';
+  /** First error for this part in this activation (ISO 8601 UTC). */
+  firstAt: string;
+  /** Newest error for this part (ISO 8601 UTC). */
+  lastAt: string;
+  /** Strom failures (PipelineErrors and contained-failure warnings) attributed to this part in this activation (>= 1). */
+  count: number;
+  /** Newest error text: secrets scrubbed, at most 500 characters. */
+  error: string;
+}
+
+/**
+ * The output part a flow block/element belongs to or feeds (issue #701, spec
+ * output-failure-reporting.md §4.1). Values of `ProductionDoc.outputBlocks`.
+ */
+export interface OutputBlockRef {
+  outputId: string;
+  outputType: OutputType;
+  outputName: string;
+  mixerInput: string | null;
+  sourceId: string | null;
+  sourceName: string | null;
+}
 
 export interface OutputDoc {
   _id: string;           // "output-{uuid}"
@@ -487,12 +561,26 @@ export interface RecordingDoc {
   sourceName?: string;
   /** Input recordings only: the source's `streamType` at activation. */
   streamType?: RecordableStreamType;
+  /**
+   * Input recordings of a multi-track input only (issue #682, OL-92): the
+   * file's audio tracks, in file order, with the track labels the input had at
+   * activation. Absent for an input with one audio track (the file has one).
+   */
+  audioTracks?: RecordingAudioTrack[];
   /** WHIP inputs only: the guest sessions on this `mixerInput` that overlap the part. */
   guests?: RecordingGuest[];
   /** The first of {@link guests} with a label — a ready list column. */
   guestLabel?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+/** One audio track of a multi-track input recording (issue #682, spec iso-input-recording.md §3.1). */
+export interface RecordingAudioTrack {
+  /** 0-based audio track in the file (the recorder's `audio_in_<index>`). */
+  index: number;
+  /** The track's label: its `audioTrackLabels` entry, else `A<stream + 1>` (issue #681). */
+  label: string;
 }
 
 /** A guest session that overlaps an input recording part (OL-32, spec §3.1). */
@@ -531,6 +619,12 @@ export interface ActiveInputRecording {
   recorderBlockId: string;
   /** `recordings/<productionId>/<mixerInput>`. Internal. */
   outputDir: string;
+  /**
+   * The recorded audio tracks of a multi-track input (issue #682), taken at
+   * activation; copied to each part's {@link RecordingDoc.audioTracks}. Absent
+   * for an input with one audio track.
+   */
+  audioTracks?: RecordingAudioTrack[];
 }
 
 /** `RecordingDoc.kind`: the program recording, or one input's own recording (OL-32). */
@@ -600,6 +694,88 @@ export interface RecordingUploadSummary {
   reason?: RecordingUploadReason;
   /** Human-readable explanation accompanying `reason`. */
   message?: string;
+}
+
+/**
+ * What the live part upload knew about one recorder's files when deactivate
+ * stopped it (issue #556, spec §6), in a form CouchDB can store (OL-96 #690).
+ */
+export interface RecordingUploadJobSession {
+  /** Session stem of the activation's files, once one had been seen. */
+  stem?: string;
+  /** `[file base name, { openedAtMs, startUtcUs? }]` — when each file was seen opening. */
+  openedAt: Array<[string, { openedAtMs: number; startUtcUs?: number }]>;
+  /** `[partKey, { startedAtMs, durationMs?, anchor? }]` — parts whose start is known, for chaining. */
+  known: Array<[string, { startedAtMs: number; durationMs?: number; anchor?: RecordingStartSource }]>;
+}
+
+/** One recorder directory of a background upload job: the files it owns on Strom. */
+export interface RecordingUploadJobDir {
+  /** `recordings/<productionId>` (program) or `recordings/<productionId>/<mixerInput>`. */
+  outputDir: string;
+  /** Set for an input's own recording directory (OL-32). */
+  mixerInput?: string;
+  /** The snapshot taken after the flow stopped, in part order. Only these files are uploaded or deleted. */
+  files: Array<{ path: string; name: string; size?: number }>;
+  /** The live session of this directory's recorder, when one ran. */
+  session?: RecordingUploadJobSession;
+}
+
+/**
+ * A deactivate's recording upload, run in the background after the production
+ * has ended (OL-96 #690, spec vod-recording-minio.md "Background upload").
+ * Written before the production is marked ended and deleted once the upload
+ * finishes, so a restart resumes it. Holds no secrets: the storage target is
+ * resolved again from `connectionId` on every run.
+ */
+export interface RecordingUploadJobDoc {
+  /** `recupload:<productionId>:<activationId>`. */
+  _id: string;
+  _rev?: string;
+  type: 'recording-upload-job';
+  productionId: string;
+  /** The Strom flow id of the activation that recorded (`RecordingDoc.activationId`). */
+  activationId: string;
+  recorderType: RecorderType;
+  /** The recording output, when known. */
+  outputId?: string;
+  /** Storage connection; absent = the default (env) connection. */
+  connectionId?: string;
+  /** `ProductionDoc.recording.startedAt` of the activation — fallback part start. */
+  recordingStartedAt?: string;
+  /** `ProductionDoc.updatedAt` at deactivate — legacy fallback part start. */
+  productionUpdatedAt: string;
+  /** The activation's input recordings (OL-32), for each input part's metadata. */
+  inputRecordings?: ActiveInputRecording[];
+  /** Input directories first, then program (spec iso-input-recording.md §5.4). */
+  dirs: RecordingUploadJobDir[];
+  /** Set when the program directory could not be listed for the snapshot. */
+  snapshotError?: string;
+  progress: {
+    /** Files uploaded and registered (or already gone from Strom). */
+    uploaded: number;
+    /** Strom paths that are finished: uploaded, failed, or gone. */
+    done: string[];
+    failed: Array<{ file: string; error: string }>;
+  };
+  /** Runs started, across restarts; capped at 3. */
+  attempts: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * `recordingUpload` on a production (OL-96 #690): set while a background upload
+ * of an earlier activation's recordings is running. Read-only; derived, never stored.
+ */
+export interface RecordingUploadProgress {
+  state: 'uploading';
+  activationId: string;
+  /** ISO 8601 — when the deactivate queued the upload. */
+  startedAt: string;
+  total: number;
+  uploaded: number;
+  failed: number;
 }
 
 // --------------- Guest calling types (issue #299, epic #208) ---------------
@@ -1073,8 +1249,12 @@ export interface Tally {
  */
 export type ProductionStatus = 'active' | 'inactive' | 'activating' | 'ended';
 
-/** Machine-readable reason a production reached `ended` (issue #255, optional). */
-export type EndedReason = 'deactivated' | 'idle' | 'flow-lost';
+/**
+ * Machine-readable reason a production reached `ended` (issue #255, optional).
+ * `flow-error`: the Strom flow stopped on its own (a pipeline error) while the
+ * production was `active` (issue #697); `endedError` carries the reason.
+ */
+export type EndedReason = 'deactivated' | 'idle' | 'flow-lost' | 'flow-error';
 
 /**
  * Why a source's selected audio stream (`SourceDoc.audioStreamIndex`) was not
@@ -1113,7 +1293,11 @@ export type ActivationWarning =
       sourceId: string;
       /** Stored assignment key (e.g. 'video_in_3'), not the compacted Strom pad. */
       mixerInput: string;
-      /** Effective SourceDoc.audioStreamIndex (> 0), 0-based. */
+      /**
+       * The selected stream that was not applied (> 0), 0-based: the effective
+       * SourceDoc.audioStreamIndex, or the `audioTracks` entry this warning is
+       * about (one warning per track that cannot be applied, issue #681).
+       */
       requestedIndex: number;
       /** v1 always clamps to the first stream. */
       appliedIndex: 0;
@@ -1141,9 +1325,6 @@ export type TamsCaptureUnavailableReason =
   | 'strom-refused';
 
 // --------------- TAMS capture (OL-81) ---------------
-
-/** TAMS container of a capture (`builtin.tams_output` `container`). */
-export type TamsContainer = 'mpegts' | 'mp4';
 
 /**
  * `ProductionDoc.tamsCaptureRun` — what this activation built (spec §5.1). Set
@@ -1256,6 +1437,17 @@ export interface ProductionDoc {
    * See `services/migrate-audio-channel-order.ts`.
    */
   audioChannelOrderV2?: boolean;
+  /**
+   * The audio mixer channel layout of the last flow build (issue #681): one
+   * `<mixerInput>:<track>` key per channel, in channel order (entry N-1 is
+   * `chN`). Persisted per-channel settings (`ch{N}_aux{M}_pre` in `values`,
+   * `chN` in `audioProcessing`) are remapped by these keys in the same write
+   * when the layout changes (a track added to an earlier source, an input
+   * added or removed), so they follow their source and track rather than the
+   * channel number. Absent until the first activation after upgrade; with no
+   * stored layout nothing is remapped. See `lib/audio-channels.ts`.
+   */
+  audioChannelLayout?: string[];
   /** Scheduled on-air start time — ISO 8601 UTC string (e.g. "2026-05-01T18:30:00.000Z") */
   airTime?: string;
   pipeline: Pipeline;
@@ -1281,6 +1473,13 @@ export interface ProductionDoc {
   sourceOffsetBlockIds?: Record<string, string>;
   /** Maps mixerInput → audio time_offset block ID — set on activate, cleared on deactivate */
   sourceAudioOffsetBlockIds?: Record<string, string>;
+  /**
+   * Maps mixerInput → the audio time_offset block IDs of the source's second
+   * and later selected tracks (issue #681), in track order. The first track's
+   * block is in `sourceAudioOffsetBlockIds`. All tracks of a source share its
+   * lipsync offset. Set on activate, cleared on deactivate.
+   */
+  sourceAudioTrackOffsetBlockIds?: Record<string, string[]>;
   /** Maps mixerInput → media-player (builtin.media_player) block ID for clip sources — set on activate, cleared on deactivate */
   clipPlayerBlockIds?: Record<string, string>;
   /**
@@ -1368,6 +1567,13 @@ export interface ProductionDoc {
    */
   endedReason?: EndedReason;
   /**
+   * Set with `endedReason: 'flow-error'` (issue #697): the last Strom
+   * `PipelineError` text for the flow (secrets scrubbed, at most 500
+   * characters), or a generic "Media pipeline stopped unexpectedly". Cleared
+   * on next activation.
+   */
+  endedError?: string;
+  /**
    * Shared-GPU usage accrual (issue #500, `docs/specs/shared-gpu-usage-metering.md`,
    * ADR-005). Both fields are additive, optional and defaulted-absent — existing
    * docs read as "never accrued", so there is no migration.
@@ -1398,6 +1604,21 @@ export interface ProductionDoc {
   gpuHours?: Record<string, number>;
   /** What this activation built for TAMS capture (spec §5.1). INTERNAL parts stripped from responses. */
   tamsCaptureRun?: TamsCaptureRun;
+  /**
+   * A block/element id of the running flow → the output parts it belongs to or
+   * feeds (issue #701, spec output-failure-reporting.md §4.1). Written by the
+   * activation in the same write as the other block-id maps, cleared by every
+   * stop path. INTERNAL: stripped from every production response
+   * (`toProductionView`). Holds no secret (names and ids only).
+   */
+  outputBlocks?: Record<string, OutputBlockRef[]>;
+  /**
+   * Output parts that reported a PipelineError in this activation (issue #701,
+   * spec §4.2). Persisted by flow-health only when an entry is first created;
+   * the in-memory state of flow-health is authoritative and is what responses
+   * return. Cleared by every stop path and by the next activation.
+   */
+  outputErrors?: OutputError[];
   /** Strom PAT keys this production owns (spec §5.1, §6). INTERNAL: never returned. */
   tamsCredentialKeys?: TamsCredentialKey[];
   createdAt: string;
